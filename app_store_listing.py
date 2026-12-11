@@ -11,8 +11,8 @@ A missing file leaves that field alone in App Store Connect; a language folder t
   app-store-listing banners --version 1.4.0 --art ./banners [--locale ...] [--dry-run]
 
 Configuration comes from `app-store.conf` in the listing directory (or `--conf`) and environment variables:
-  BUNDLE_ID, PLATFORM (IOS or MAC_OS, default IOS), ASC_ISSUER_ID, ASC_KEY_ID, optional ASC_KEY_PATH
-  (default: ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8).
+  BUNDLE_ID, PLATFORM (config) / ASC_PLATFORM (env; IOS or MAC_OS, default IOS), ASC_ISSUER_ID, ASC_KEY_ID,
+  optional ASC_KEY_PATH (default: ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8).
 
 Standard library only; signs JWTs with openssl.
 """
@@ -146,9 +146,10 @@ def read_conf(path: Path) -> dict[str, str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        match = re.fullmatch(r"([A-Z_]+)=['\"]?([^'\"$]*)['\"]?", stripped)
+        match = re.fullmatch(r"([A-Z_]+)=(?:'([^']*)'|\"([^\"]*)\"|([^#\"'$]*?))\s*(?:#.*)?", stripped)
         if match:
-            conf[match[1]] = match[2]
+            value = next(g for g in match.groups()[1:] if g is not None)
+            conf[match[1]] = value.strip()
     return conf
 
 
@@ -448,13 +449,34 @@ def delivery_state(screenshot: dict) -> str | None:
 
 
 def set_matches(current: list[dict], files: list[tuple[str, Path, str]]) -> bool:
-    """Same file names in the same order, each with the local checksum. App Store Connect reports the checksum only once an upload is
-    processed, so a committed upload still processing (UPLOAD_COMPLETE) matches by name; re-uploading it would only restart processing."""
-    if [s["attributes"]["fileName"] for s in current] != [name for name, _, _ in files]:
+    """The same images in the same order, by checksum; file names may differ (a set reordered in place keeps the names it was uploaded
+    with). App Store Connect reports the checksum only once an upload is processed, so a committed upload still processing
+    (UPLOAD_COMPLETE) matches by name; re-uploading it would only restart processing."""
+    if len(current) != len(files):
         return False
     return all(s["attributes"].get("sourceFileChecksum") == checksum
-               or (s["attributes"].get("sourceFileChecksum") is None and delivery_state(s) == "UPLOAD_COMPLETE")
-               for s, (_, _, checksum) in zip(current, files))
+               or (s["attributes"].get("sourceFileChecksum") is None and delivery_state(s) == "UPLOAD_COMPLETE"
+                   and s["attributes"]["fileName"] == name)
+               for s, (name, _, checksum) in zip(current, files))
+
+
+def reordered_ids(current: list[dict], files: list[tuple[str, Path, str]]) -> list[str] | None:
+    """The ids of the set's screenshots in the local order when the set holds the exact local images (by checksum) in another order;
+    None when anything must be uploaded or removed. A screenshot without a checksum yet (still processing) never matches."""
+    if len(current) != len(files):
+        return None
+    by_checksum: dict[str, list[str]] = {}
+    for screenshot in current:
+        checksum = screenshot["attributes"].get("sourceFileChecksum")
+        if checksum is None:
+            return None
+        by_checksum.setdefault(checksum, []).append(screenshot["id"])
+    ids = []
+    for _, _, checksum in files:
+        if not by_checksum.get(checksum):
+            return None
+        ids.append(by_checksum[checksum].pop(0))
+    return ids or None
 
 
 def wait_for_processing(client: Client, ids: list[str], timeout: float = 600) -> tuple[list[str], list[str]]:
@@ -488,7 +510,7 @@ def screenshots(client: Client, root: Path, previews: Path, version_string: str,
     if missing:
         raise Failure(f"no folder for {', '.join(missing)}")
     print(f"{'dry run: ' if dry_run else ''}screenshots for {version_string} ({state(version)}) from {previews}")
-    # (label, localization, display type, set, current screenshots, files); everything is checked before the first write
+    # (label, localization, display type, set, current screenshots, files, reorder); everything is checked before the first write
     plan, problems = [], []
     for locale in locales:
         for target, (display_type, _) in targets.items():
@@ -506,14 +528,25 @@ def screenshots(client: Client, root: Path, previews: Path, version_string: str,
                 processing = sum(delivery_state(s) == "UPLOAD_COMPLETE" for s in current)
                 print(f"  {label}: up to date" + (f" ({processing} still processing in App Store Connect)" if processing else ""))
                 continue
-            print(f"  {label}: replace {len(current)} with {len(files)} ({', '.join(n for n, _, _ in files)})")
-            plan.append((label, localizations[locale], display_type, current_set, current, files))
+            order = reordered_ids(current, files)
+            if order:
+                print(f"  {label}: reorder {len(order)} (nothing to upload)")
+            else:
+                print(f"  {label}: replace {len(current)} with {len(files)} ({', '.join(n for n, _, _ in files)})")
+            plan.append((label, localizations[locale], display_type, current_set, current, files, order))
     if problems:
         raise Failure("\n".join(problems))
     if dry_run:
         return
+    if plan:
+        _ = client.bearer  # ensure we have a freshly signed token before deleting any existing screenshots
     uploaded = []  # every language is uploaded before waiting, so one slow image does not hold up the rest
-    for label, localization, display_type, current_set, current, files in plan:
+    for label, localization, display_type, current_set, current, files, order in plan:
+        if order:
+            client.request("PATCH", f"/appScreenshotSets/{current_set['id']}/relationships/appScreenshots",
+                           {"data": [{"type": "appScreenshots", "id": i} for i in order]}, retries=2)
+            print(f"  {label}: reordered {len(order)}")
+            continue
         if current_set is None:
             current_set = client.request("POST", "/appScreenshotSets", {"data": {
                 "type": "appScreenshotSets", "attributes": {"screenshotDisplayType": display_type},
@@ -603,12 +636,17 @@ def wait_for_banners(client: Client, names: dict[str, str], timeout: float = 180
 
 
 def banners(client: Client, root: Path, art: Path, version_string: str, only: list[str], dry_run: bool) -> None:
+    if client.platform != "IOS":
+        raise Failure(f"banners are supported only for IOS apps (current platform: {client.platform})")
+    locales = [f.name for f in locale_dirs(root) if not only or f.name in only]
+    missing = sorted(set(only) - set(locales))
+    if missing:
+        raise Failure(f"no folder for {', '.join(missing)}")
     app = find_app(client)
     version = find_version(client, app, version_string)
     if state(version) not in EDITABLE_STATES:
         raise Failure(f"version {version_string} is {state(version)}; banners can change only while it is being prepared")
     localizations = {r["attributes"]["locale"]: r for r in client.get(f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations", limit="200")}
-    locales = [f.name for f in locale_dirs(root) if not only or f.name in only]
     print(f"{'dry run: ' if dry_run else ''}banners for {version_string} ({state(version)}) from {art}")
     plan, problems = [], []
     for locale in locales:

@@ -145,16 +145,22 @@ class ScreenshotTests(unittest.TestCase):
                 listing.check_screenshots("en-US", "mac-16", listing.local_screenshots(Path(tmp), "en-US", "mac-16"), targets=mac_targets),
                 ["en-US/mac-16/02_bad.png: 1920x1080, not a APP_DESKTOP size"])
 
-    def test_set_matches(self):
-        def shot(name, checksum, state="COMPLETE"):
-            return {"attributes": {"fileName": name, "sourceFileChecksum": checksum, "assetDeliveryState": {"state": state}}}
+    def test_set_matches_and_reorder(self):
+        def shot(sid, name, checksum, state="COMPLETE"):
+            return {"id": sid, "attributes": {"fileName": name, "sourceFileChecksum": checksum, "assetDeliveryState": {"state": state}}}
         files = [("01_1.png", Path("a"), "c1"), ("02_4.png", Path("b"), "c2")]
-        self.assertTrue(listing.set_matches([shot("01_1.png", "c1"), shot("02_4.png", "c2")], files))
-        self.assertTrue(listing.set_matches([shot("01_1.png", "c1"), shot("02_4.png", None, "UPLOAD_COMPLETE")], files))
-        self.assertFalse(listing.set_matches([shot("01_1.png", "c1"), shot("02_4.png", None, "AWAITING_UPLOAD")], files))
-        self.assertFalse(listing.set_matches([shot("01_1.png", "c1"), shot("02_4.png", "old")], files))
-        self.assertFalse(listing.set_matches([shot("02_4.png", "c2"), shot("01_1.png", "c1")], files))
-        self.assertFalse(listing.set_matches([shot("01_1.png", "c1")], files))
+        self.assertTrue(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", "c2")], files))
+        # Renamed files with the same checksums in the same order still match (e.g. after an in-place reorder)
+        self.assertTrue(listing.set_matches([shot("1", "old_a.png", "c1"), shot("2", "old_b.png", "c2")], files))
+        self.assertTrue(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", None, "UPLOAD_COMPLETE")], files))
+        self.assertFalse(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", None, "AWAITING_UPLOAD")], files))
+        self.assertFalse(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", "old")], files))
+        self.assertFalse(listing.set_matches([shot("2", "02_4.png", "c2"), shot("1", "01_1.png", "c1")], files))
+        self.assertFalse(listing.set_matches([shot("1", "01_1.png", "c1")], files))
+        # Reorder-without-upload detects swapped checksums and returns the target id order
+        self.assertEqual(listing.reordered_ids([shot("2", "02_4.png", "c2"), shot("1", "01_1.png", "c1")], files), ["1", "2"])
+        self.assertIsNone(listing.reordered_ids([shot("2", "02_4.png", None, "UPLOAD_COMPLETE"), shot("1", "01_1.png", "c1")], files))
+        self.assertIsNone(listing.reordered_ids([shot("1", "01_1.png", "c1")], files))
 
     def test_not_png(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,16 +171,36 @@ class ScreenshotTests(unittest.TestCase):
 
 
 class ConfTests(unittest.TestCase):
-    def test_reads_conf_and_resolves_platform(self):
+    def test_reads_conf_with_inline_comments_and_resolves_platform(self):
         with tempfile.TemporaryDirectory() as tmp:
             conf_path = Path(tmp) / "app-store.conf"
-            conf_path.write_text("# comment\nBUNDLE_ID=com.example.app\nPLATFORM=MAC_OS\nASC_KEY_ID=ABC1234567\nASC_ISSUER_ID=00000000-0000-0000-0000-000000000000\n")
+            conf_path.write_text(
+                "# comment\n"
+                "BUNDLE_ID=com.example.app # inline comment\n"
+                "PLATFORM=MAC_OS          # IOS or MAC_OS\n"
+                "ASC_KEY_ID='ABC1234567'  # quoted\n"
+                "ASC_ISSUER_ID=00000000-0000-0000-0000-000000000000\n"
+            )
             conf = listing.read_conf(conf_path)
             self.assertEqual(conf["BUNDLE_ID"], "com.example.app")
+            self.assertEqual(conf["ASC_KEY_ID"], "ABC1234567")
             self.assertEqual(listing.resolve_platform(conf), "MAC_OS")
             self.assertEqual(listing.resolve_platform(conf, "IOS"), "IOS")
             with self.assertRaises(listing.Failure):
                 listing.resolve_platform(conf, "TV_OS")
+
+
+class BannerValidationTests(unittest.TestCase):
+    def test_rejects_macos_and_unknown_locale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "en-US").mkdir()
+            mac_client = listing.Client(lambda: "tok", "com.example.mac", platform="MAC_OS")
+            with self.assertRaisesRegex(listing.Failure, "IOS"):
+                listing.banners(mac_client, root, root, "1.0", [], True)
+            ios_client = listing.Client(lambda: "tok", "com.example.ios", platform="IOS")
+            with self.assertRaisesRegex(listing.Failure, "no folder for xx-XX"):
+                listing.banners(ios_client, root, root, "1.0", ["xx-XX"], True)
 
 
 if __name__ == "__main__":

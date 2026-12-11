@@ -38,7 +38,7 @@ ASC_KEY_ID=YOURKEYID1
 ASC_ISSUER_ID=00000000-0000-0000-0000-000000000000
 ```
 
-Place the matching App Store Connect API key (App Manager role) at `~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8`, or override with `ASC_KEY_PATH` / `ASC_KEY_ID` / `ASC_ISSUER_ID` environment variables.
+Place the matching App Store Connect API key (App Manager role) at `~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8`, or override with `ASC_KEY_PATH`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PLATFORM`, or `BUNDLE_ID` environment variables.
 
 ## Commands
 
@@ -62,7 +62,14 @@ Expects `<previews>/<locale>/<target>/*.png` (the output layout of `store-previe
 - **`IOS`**: `iphone-6.9-lg` (`APP_IPHONE_67`) and `ipad-13` (`APP_IPAD_PRO_3GEN_129`)
 - **`MAC_OS`**: `mac-16` (`APP_DESKTOP`, or override with `SCREENSHOT_TARGET` in `app-store.conf`)
 
-Only sets whose filenames or MD5 checksums differ are replaced, and all languages are uploaded before waiting for App Store Connect to process them.
+Only sets whose image checksums or order differ are touched:
+
+- If a set already holds the exact same images (by MD5 checksum) in a different order, it is reordered in place via `PATCH` without re-uploading.
+- Otherwise, every local image is validated and a fresh API token is signed before any remote screenshots are deleted, and all languages are uploaded before waiting for App Store Connect to process them. Note that because App Store Connect caps each set at 10 screenshots, replacing a set deletes the old screenshots before uploading the new ones; if a network error interrupts an upload midway, re-run the command to finish replacing that set.
+
+### Banners
+
+`banners` syncs iOS header and search-results art (`<art>/<locale>/header.png` and `search.png`) via App Store Connect's Asset Library. It is iOS-only and validates `--locale` against your listing directory before making any requests.
 
 ## Tests
 
