@@ -2,6 +2,15 @@
 
 The project uses semantic versioning. Before 1.0.0, a minor version may change the command line interface, the `app-store.conf` format or the listing folder layout.
 
+## Unreleased
+
+- `screenshots` uses App Store Connect's App Asset Library instead of the screenshot sets, which App Store Connect API 4.5.1 deprecates. Existing screenshots are recognised and not uploaded again.
+- `screenshots` uploads iPhone Duo screenshots from the `iphone-duo-outer` and `iphone-duo-inner` folders. Both displays share one group and its limit.
+- `screenshots --target` syncs one device only.
+- `screenshots` replaces only the images that changed, uploads an image shared by several languages once, and changes nothing in the listing until every image is processed.
+- `screenshots` and `banners` put the earlier images back when a new one cannot be placed, stop when a file changes while they run, and report images that App Review rejected.
+- Accepted screenshot sizes and limits are read from App Store Connect instead of being built in.
+
 ## 0.1.0
 
 First release.

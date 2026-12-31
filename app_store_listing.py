@@ -7,7 +7,7 @@ A missing file leaves that field alone in App Store Connect; a language folder t
   app-store-listing check
   app-store-listing pull [--version 1.4.0] [--locale en-US ...]
   app-store-listing push --version 1.4.0 [--locale de-DE ...] [--dry-run]
-  app-store-listing screenshots --version 1.4.0 --previews ./previews [--locale ...] [--dry-run]
+  app-store-listing screenshots --version 1.4.0 --previews ./previews [--locale ...] [--target ...] [--dry-run]
   app-store-listing banners --version 1.4.0 --art ./banners [--locale ...] [--dry-run]
 
 Configuration comes from `app-store.conf` in the listing directory (or `--conf`) and environment variables:
@@ -19,6 +19,7 @@ Standard library only; signs JWTs with openssl.
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -31,16 +32,17 @@ import urllib.request
 from pathlib import Path
 
 API = "https://api.appstoreconnect.apple.com/v1"
-MAX_SCREENSHOTS = 10
-
-# Platform -> {store-previews target folder: (App Store Connect display type, accepted sizes)}
-PLATFORM_SCREENSHOT_TARGETS: dict[str, dict[str, tuple[str, set[tuple[int, int]]]]] = {
+# Platform -> {store-previews target folder: App Store Connect placement group}. The sizes and the limit of a group come from App Store
+# Connect. Folders of the same group are one row of screenshots there, in this order: iPhone Duo has one group for both of its displays.
+PLATFORM_SCREENSHOT_TARGETS: dict[str, dict[str, str]] = {
     "IOS": {
-        "iphone-6.9-lg": ("APP_IPHONE_67", {(1290, 2796), (1320, 2868), (1260, 2736)}),
-        "ipad-13": ("APP_IPAD_PRO_3GEN_129", {(2048, 2732), (2064, 2752)}),
+        "iphone-6.9-lg": "IPHONE_DYNAMIC_ISLAND_LARGE_PROFILE",
+        "ipad-13": "IPAD_13_PROFILE",
+        "iphone-duo-outer": "IPHONE_DUO_PROFILE",
+        "iphone-duo-inner": "IPHONE_DUO_PROFILE",
     },
     "MAC_OS": {
-        "mac-16": ("APP_DESKTOP", {(1280, 800), (1440, 900), (2560, 1600), (2880, 1800)}),
+        "mac-16": "MAC_PROFILE",
     },
 }
 
@@ -68,6 +70,14 @@ LIVE_STATES = {"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"}
 
 class Failure(Exception):
     pass
+
+
+class NotFound(Failure):
+    """What the request is about does not exist (any more)."""
+
+
+class Unanswered(Failure):
+    """No clear answer to a request, so it may have been carried out."""
 
 
 # Local files
@@ -160,13 +170,11 @@ def resolve_platform(conf: dict[str, str], override: str | None = None) -> str:
     return platform
 
 
-def screenshot_targets_for(platform: str, conf: dict[str, str] | None = None) -> dict[str, tuple[str, set[tuple[int, int]]]]:
-    targets = dict(PLATFORM_SCREENSHOT_TARGETS[platform])
+def screenshot_targets_for(platform: str, conf: dict[str, str] | None = None) -> dict[str, str]:
     custom_target = (conf or {}).get("SCREENSHOT_TARGET")
     if custom_target and platform == "MAC_OS":
-        _, sizes = targets["mac-16"]
-        return {custom_target: ("APP_DESKTOP", sizes)}
-    return targets
+        return {custom_target: PLATFORM_SCREENSHOT_TARGETS["MAC_OS"]["mac-16"]}
+    return dict(PLATFORM_SCREENSHOT_TARGETS[platform])
 
 
 def b64url(data: bytes) -> str:
@@ -235,17 +243,32 @@ class Client:
                 details = "; ".join(e.get("detail") or e.get("title", "") for e in json.loads(error.read()).get("errors", []))
             except ValueError:
                 details = ""
-            raise Failure(f"{method} {path}: HTTP {error.code} {details}".rstrip()) from None
-        except (urllib.error.URLError, TimeoutError) as error:
+            kind = Unanswered if error.code >= 500 else NotFound if error.code == 404 else Failure
+            raise kind(f"{method} {path}: HTTP {error.code} {details}".rstrip()) from None
+        except (OSError, http.client.HTTPException) as error:
             if retries:
                 time.sleep(2)
                 return self.request(method, path, body, retries - 1, **query)
-            raise Failure(f"{method} {path}: {getattr(error, 'reason', error)}; run the command again (it sends only what still differs)") from None
+            raise Unanswered(f"{method} {path}: {getattr(error, 'reason', error)}; run the command again (it sends only what still differs)") from None
         return json.loads(text) if text else {}
 
     def get(self, path: str, **query: str) -> list[dict]:
         # App Store Connect answers reads with an occasional transient 500 or timeout; writes are not retried
         return self.request("GET", path, retries=2, **query)["data"]
+
+    def get_all(self, path: str, **query: str) -> tuple[list[dict], dict[str, dict]]:
+        """Every page of a list, and the resources included with it by id."""
+        data, included = [], {}
+        while True:
+            page = self.request("GET", path, retries=2, **query)
+            data += page["data"]
+            included.update({r["id"]: r for r in page.get("included") or []})
+            following = (page.get("links") or {}).get("next")
+            if not following:
+                return data, included
+            if not following.startswith(API + "/"):  # the token goes nowhere else
+                raise Failure(f"GET {path}: unexpected next page {following}")
+            path, query = following[len(API):], {}
 
 
 def connect(conf_path: Path, platform_override: str | None = None) -> tuple[Client, dict[str, str]]:
@@ -398,174 +421,375 @@ def png_size(path: Path) -> tuple[int, int]:
     return int.from_bytes(header[16:20], "big"), int.from_bytes(header[20:24], "big")
 
 
+SCREENSHOT_CATEGORY = "APP_SCREENSHOTS_AND_PREVIEWS"
+IMAGE_PROCESSING = {"AWAITING_UPLOAD", "UPLOAD_COMPLETE"}
+REJECTED_ADVICE = "change the image, or resolve the rejection in App Store Connect"
+USABLE_IMAGES = {"UPLOAD_COMPLETE", "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "ACCEPTED", "APPROVED"}
+
+
+def checksum_of(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()[:12]
+
+
+def digest(path: Path) -> str:
+    return checksum_of(path.read_bytes())
+
+
 def local_screenshots(previews: Path, locale: str, target: str) -> list[tuple[str, Path, str]]:
-    """(file name, path, MD5) in display order: the rendered NN_*.png files of the locale's target folder."""
+    """(library file name, path, checksum) in display order: the rendered NN_*.png files of the locale's target folder. The Asset Library
+    reports no checksum, so the name carries it: that is how a later run recognises an image that is already there."""
     folder = previews / locale / target
     files = sorted(folder.glob("*.png")) if folder.is_dir() else []
-    return [(f.name, f, hashlib.md5(f.read_bytes()).hexdigest()) for f in files]
+    return [(f"{target}-{f.stem}-{checksum}.png", f, checksum) for f in files for checksum in [digest(f)]]
 
 
-def check_screenshots(locale: str, target: str, files: list[tuple[str, Path, str]],
-                      targets: dict[str, tuple[str, set[tuple[int, int]]]] | None = None) -> list[str]:
-    targets = targets or PLATFORM_SCREENSHOT_TARGETS["IOS"]
-    display_type, sizes = targets[target]
-    where = f"{locale}/{target}"
-    problems = [f"{where}: {len(files)} screenshots, limit {MAX_SCREENSHOTS}"] if len(files) > MAX_SCREENSHOTS else []
-    for name, path, _ in files:
+def screenshot_specs(client: Client) -> dict[str, tuple[set[tuple[int, int]], int]]:
+    """placement group -> (accepted sizes, most screenshots in it), as App Store Connect lists them now."""
+    data = client.get("/appAssetLibraryRefData")[0]["attributes"]
+    sizes = {s["specId"]: (s["dimensions"]["maxWidth"], s["dimensions"]["maxHeight"]) for s in data["imageSpecs"]}
+    limits = {group: limit["maxCount"]
+              for feature in data["features"] if feature["featureId"] == "APP_STORE_VERSIONS"
+              for policy in feature["placementPolicies"] if policy["placementType"] == "APP_SCREENSHOT"
+              for limit in policy["groupLimits"] for group in limit["groupIds"]}
+    return {mapping["placementGroupId"]: ({sizes[s] for s in mapping["specs"] if s in sizes}, limits[mapping["placementGroupId"]])
+            for kind in data["placementTypes"] if kind["placementTypeId"] == "APP_SCREENSHOT"
+            for mapping in kind["specMappings"] if mapping["placementGroupId"] in limits}
+
+
+def check_screenshots(where: str, files: list[tuple[str, Path, str]], sizes: set[tuple[int, int]], limit: int) -> list[str]:
+    problems = [f"{where}: {len(files)} screenshots, limit {limit}"] if len(files) > limit else []
+    for _, path, _ in files:
         if png_size(path) not in sizes:
-            problems.append(f"{where}/{name}: {'x'.join(map(str, png_size(path)))}, not a {display_type} size")
+            accepted = ", ".join(f"{w}x{h}" for w, h in sorted(sizes))
+            problems.append(f"{where}/{path.name}: {'x'.join(map(str, png_size(path)))}, not one of {accepted}")
     return problems
 
 
-def screenshot_set(client: Client, localization: dict, display_type: str) -> tuple[dict | None, list[dict]]:
-    sets = [s for s in client.get(f"/appStoreVersionLocalizations/{localization['id']}/appScreenshotSets")
-            if s["attributes"]["screenshotDisplayType"] == display_type]
-    if not sets:
-        return None, []
-    return sets[0], client.get(f"/appScreenshotSets/{sets[0]['id']}/appScreenshots", limit="200")
+def name_checksum(name: str | None) -> str | None:
+    match = re.search(r"-([0-9a-f]{12})\.png$", name or "")
+    return match[1] if match else None
 
 
-def upload_screenshot(client: Client, set_id: str, name: str, path: Path, checksum: str) -> str:
+def old_checksums(client: Client, localization: dict) -> dict[tuple[str, int], str | None]:
+    """(file name, size) -> checksum of the screenshots uploaded before their names carried it. Only the deprecated screenshot sets still
+    report it; without them those screenshots are uploaded once more. None when two different images share a name and size."""
+    found: dict[tuple[str, int], str | None] = {}
+    try:
+        for screenshot_set in client.get(f"/appStoreVersionLocalizations/{localization['id']}/appScreenshotSets"):
+            for screenshot in client.get(f"/appScreenshotSets/{screenshot_set['id']}/appScreenshots", limit="200"):
+                attributes = screenshot["attributes"]
+                key, checksum = (attributes["fileName"], attributes["fileSize"]), (attributes.get("sourceFileChecksum") or "")[:12] or None
+                found[key] = checksum if found.get(key, checksum) == checksum else None
+    except Failure as failure:
+        print(f"  no checksums for earlier uploads ({failure})", file=sys.stderr)
+        return {}
+    return found
+
+
+def current_screenshots(client: Client, localization: dict) -> dict[str, list[tuple[str, str | None, str | None]]]:
+    """placement group -> (placement id, checksum or None when unknown, state of the image) in display order."""
+    placements, images = client.get_all(f"/appStoreVersionLocalizations/{localization['id']}/placements", limit="200", include="image",
+                                        sort="placementGroupPosition", **{"filter[placementType]": "APP_SCREENSHOT"})
+    found: dict[str, list[tuple[str, str | None, str | None]]] = {}
+    earlier = None
+    for placement in placements:
+        image = images.get(((placement["relationships"].get("image") or {}).get("data") or {}).get("id"))
+        checksum = None
+        if image and image["attributes"].get("state") not in ("AWAITING_UPLOAD", "FAILED"):
+            checksum = name_checksum(image["attributes"].get("fileName"))
+            if checksum is None:
+                if earlier is None:
+                    earlier = old_checksums(client, localization)
+                checksum = earlier.get((image["attributes"].get("fileName"), image["attributes"].get("fileSize")))
+        image_state = image["attributes"].get("state") if image else None
+        found.setdefault(placement["attributes"]["placementGroup"], []).append((placement["id"], checksum, image_state))
+    return found
+
+
+def match_screenshots(current: list[tuple[str, str | None, str | None]], files: list[tuple[str, Path, str]]) -> tuple[list[str | None], list[str]]:
+    """The placement to keep for each local file (None: a new one is needed), and the placements to remove."""
+    unused = list(current)
+    kept: list[str | None] = []
+    for _, _, checksum in files:
+        placement = next((p for p in unused if p[1] == checksum), None)
+        if placement:
+            unused.remove(placement)
+        kept.append(placement[0] if placement else None)
+    return kept, [placement_id for placement_id, _, _ in unused]
+
+
+def upload_image(client: Client, library: str, name: str, path: Path, category: str) -> str:
     data = path.read_bytes()
-    reserved = client.request("POST", "/appScreenshots", {"data": {
-        "type": "appScreenshots", "attributes": {"fileName": name, "fileSize": len(data)},
-        "relationships": {"appScreenshotSet": {"data": {"type": "appScreenshotSets", "id": set_id}}}}})["data"]
+    if checksum_of(data) != name_checksum(name):  # under this name a later run would take the other content for the planned one
+        raise Failure(f"{path} changed while the command was running; nothing in the listing was changed, run the command again")
+    started = time.time()
+    print(f"    {name}: uploading {len(data) / 1e6:.1f} MB", flush=True)
+    reserved = client.request("POST", "/appAssetLibraryImages", {"data": {
+        "type": "appAssetLibraryImages", "attributes": {"category": category, "fileName": name, "fileSize": len(data)},
+        "relationships": {"assetLibrary": {"data": {"type": "appAssetLibraries", "id": library}}}}})["data"]
     for operation in reserved["attributes"]["uploadOperations"]:
         part = data[operation["offset"]:operation["offset"] + operation["length"]]
         headers = {h["name"]: h["value"] for h in operation.get("requestHeaders") or []}
         req = urllib.request.Request(operation["url"], data=part, method=operation["method"], headers=headers)
         try:
             urllib.request.urlopen(req, timeout=120).close()
-        except (urllib.error.URLError, TimeoutError) as error:
+        except (OSError, http.client.HTTPException) as error:
             raise Failure(f"uploading {name}: {getattr(error, 'reason', error)}; run the command again") from None
-    # committing and ordering set the same values when repeated, so unlike the other writes they retry a transient error
-    client.request("PATCH", f"/appScreenshots/{reserved['id']}", {"data": {
-        "type": "appScreenshots", "id": reserved["id"], "attributes": {"uploaded": True, "sourceFileChecksum": checksum}}}, retries=2)
+    # committing sets the same value when repeated, so unlike most other writes it retries a transient error
+    client.request("PATCH", f"/appAssetLibraryImages/{reserved['id']}", {"data": {
+        "type": "appAssetLibraryImages", "id": reserved["id"], "attributes": {"uploaded": True}}}, retries=2)
+    print(f"    {name}: uploaded in {time.time() - started:.0f} s", flush=True)
     return reserved["id"]
 
 
-def delivery_state(screenshot: dict) -> str | None:
-    return (screenshot["attributes"].get("assetDeliveryState") or {}).get("state")
-
-
-def set_matches(current: list[dict], files: list[tuple[str, Path, str]]) -> bool:
-    """The same images in the same order, by checksum; file names may differ (a set reordered in place keeps the names it was uploaded
-    with). App Store Connect reports the checksum only once an upload is processed, so a committed upload still processing
-    (UPLOAD_COMPLETE) matches by name; re-uploading it would only restart processing."""
-    if len(current) != len(files):
-        return False
-    return all(s["attributes"].get("sourceFileChecksum") == checksum
-               or (s["attributes"].get("sourceFileChecksum") is None and delivery_state(s) == "UPLOAD_COMPLETE"
-                   and s["attributes"]["fileName"] == name)
-               for s, (name, _, checksum) in zip(current, files))
-
-
-def reordered_ids(current: list[dict], files: list[tuple[str, Path, str]]) -> list[str] | None:
-    """The ids of the set's screenshots in the local order when the set holds the exact local images (by checksum) in another order;
-    None when anything must be uploaded or removed. A screenshot without a checksum yet (still processing) never matches."""
-    if len(current) != len(files):
-        return None
-    by_checksum: dict[str, list[str]] = {}
-    for screenshot in current:
-        checksum = screenshot["attributes"].get("sourceFileChecksum")
-        if checksum is None:
-            return None
-        by_checksum.setdefault(checksum, []).append(screenshot["id"])
-    ids = []
-    for _, _, checksum in files:
-        if not by_checksum.get(checksum):
-            return None
-        ids.append(by_checksum[checksum].pop(0))
-    return ids or None
-
-
-def wait_for_processing(client: Client, ids: list[str], timeout: float = 600) -> tuple[list[str], list[str]]:
-    """Apple processes uploads asynchronously; returns (failures, ids still processing at the timeout)."""
-    pending, problems, deadline = set(ids), [], time.time() + timeout
-    while pending and time.time() < deadline:
-        for screenshot_id in sorted(pending):
-            delivery = client.request("GET", f"/appScreenshots/{screenshot_id}", retries=2)["data"]["attributes"]
-            status = (delivery.get("assetDeliveryState") or {}).get("state")
-            if status == "COMPLETE":
-                pending.discard(screenshot_id)
-            elif status == "FAILED":
-                pending.discard(screenshot_id)
-                errors = (delivery.get("assetDeliveryState") or {}).get("errors") or []
-                problems.append(f"{delivery.get('fileName')}: processing failed {'; '.join(e.get('description', '') for e in errors)}".rstrip())
+def wait_for_images(client: Client, names: dict[str, str], timeout: float = 1800) -> list[str]:
+    """Processing a single image can take minutes, so every image is uploaded before any is waited for."""
+    pending, problems, started = dict(names), [], time.time()
+    while pending:
+        for image_id, name in sorted(pending.items()):
+            image = client.request("GET", f"/appAssetLibraryImages/{image_id}", retries=2)["data"]["attributes"]
+            status = image.get("state")
+            if status in IMAGE_PROCESSING:
+                continue
+            del pending[image_id]
+            print(f"    {name}: {status} after {time.time() - started:.0f} s ({len(pending)} left)", flush=True)
+            if "FAIL" in str(status):
+                problems.append(f"{name}: processing failed ({status}) {json.dumps(image.get('stateDetails') or '')}")
+        if pending and time.time() - started > timeout:
+            raise Failure(f"{len(pending)} images still processing after {timeout / 60:.0f} minutes; nothing was placed, "
+                          "run the command again later")
         if pending:
-            time.sleep(5)
-    return problems, sorted(pending)
+            time.sleep(10)
+    return problems
+
+
+def place_image(client: Client, localization: dict, placement_type: str, group: str, image_id: str) -> str:
+    return client.request("POST", "/appAssetLibraryPlacements", {"data": {
+        "type": "appAssetLibraryPlacements", "attributes": {"placementType": placement_type, "placementGroup": group},
+        "relationships": {"appStoreVersionLocalization": {"data": {"type": "appStoreVersionLocalizations", "id": localization["id"]}},
+                          "image": {"data": {"type": "appAssetLibraryImages", "id": image_id}}}}})["data"]["id"]
+
+
+def group_placements(client: Client, localization: dict, placement_type: str, group: str) -> list[tuple[str, str | None]]:
+    """(placement id, image id) in display order."""
+    placements, _ = client.get_all(f"/appStoreVersionLocalizations/{localization['id']}/placements", limit="200", include="image",
+                                   sort="placementGroupPosition", **{"filter[placementType]": placement_type})
+    return [(p["id"], ((p["relationships"].get("image") or {}).get("data") or {}).get("id"))
+            for p in placements if p["attributes"]["placementGroup"] == group]
+
+
+def remove_placement(client: Client, placement_id: str) -> bool:
+    """False when somebody else had removed it already."""
+    try:
+        client.request("DELETE", f"/appAssetLibraryPlacements/{placement_id}")
+    except NotFound:
+        return False
+    return True
+
+
+def order_placements(client: Client, localization: dict, group: str, order: list[str]) -> None:
+    client.request("POST", "/appAssetLibraryPlacementOrderingRequests", {"data": {
+        "type": "appAssetLibraryPlacementOrderingRequests", "attributes": {"placementGroup": group},
+        "relationships": {"appStoreVersionLocalization": {"data": {"type": "appStoreVersionLocalizations", "id": localization["id"]}},
+                          "orderedPlacements": {"data": [{"type": "appAssetLibraryPlacements", "id": i} for i in order]}}}}, retries=2)
+
+
+class Changes:
+    """What one run did to a group, so that undoing it leaves alone what somebody else changed at the same time."""
+
+    def __init__(self) -> None:
+        self.placed: list[str] = []  # the placements that show the new images, in their order
+        self.own: list[str] = []  # those of them that this run certainly made
+        self.removed: list[str] = []
+
+
+def add_placements(client: Client, localization: dict, placement_type: str, group: str, limit: int, known: list[str], image_ids: list[str],
+                   obsolete: list[str], changes: Changes) -> None:
+    """Places the images in a group that holds the `known` placements now. A full group takes no more, so there an obsolete placement goes
+    just before each new one, and is taken off the `obsolete` list."""
+    count = len(known)
+    for image_id in image_ids:
+        if count >= limit and obsolete:
+            placement_id = obsolete.pop(0)
+            try:
+                if remove_placement(client, placement_id):
+                    changes.removed.append(placement_id)
+            except Unanswered:
+                changes.removed.append(placement_id)
+                raise
+            count -= 1
+        try:
+            changes.placed.append(place_image(client, localization, placement_type, group, image_id))
+            changes.own.append(changes.placed[-1])
+        except Unanswered:
+            # It may be there all the same. If the group shows the image now, that is what this run wants, whoever placed it; but nothing
+            # tells who did, so it does not count as this run's own.
+            found = [placement_id for placement_id, shown in group_placements(client, localization, placement_type, group)
+                     if shown == image_id and placement_id not in known and placement_id not in changes.placed]
+            if not found:
+                raise
+            changes.placed.append(found[0])
+        count += 1
+
+
+def replace_placements(client: Client, label: str, localization: dict, placement_type: str, group: str, limit: int, image_ids: list[str],
+                       removed: list[str]) -> list[str]:
+    """Places the images and removes the `removed` placements; returns the new placements. If an image cannot be placed, what was done
+    so far is undone."""
+    if not image_ids and not removed:
+        return []
+    before, obsolete, changes = group_placements(client, localization, placement_type, group), list(removed), Changes()
+    try:
+        add_placements(client, localization, placement_type, group, limit, [placement_id for placement_id, _ in before], image_ids, obsolete, changes)
+    except Failure as failure:
+        try:
+            others = undo_changes(client, localization, placement_type, group, limit, before, changes)
+        except Failure as second:
+            raise Failure(f"{label}: {failure}; putting the earlier images back failed too ({second}), so some may be missing: "
+                          "check App Store Connect and run the command again") from None
+        advice = (f"new images that may be somebody else's were left there: {others}. The next run removes what has no local file, "
+                  "so check App Store Connect first" if others else "run the command again")
+        raise Failure(f"{label}: {failure}; its earlier images are back in place; {advice}") from None
+    for placement_id in obsolete:  # if this fails, the next run removes the rest
+        remove_placement(client, placement_id)
+    return changes.placed
+
+
+def undo_changes(client: Client, localization: dict, placement_type: str, group: str, limit: int, before: list[tuple[str, str | None]],
+                 changes: Changes) -> int:
+    """Removes what this run certainly placed and places again what it removed. Returns how many other new placements there are."""
+    now = [placement_id for placement_id, _ in group_placements(client, localization, placement_type, group)]
+    own = [placement_id for placement_id in now if placement_id in changes.own]
+    others = [placement_id for placement_id in now if placement_id not in dict(before) and placement_id not in own]
+    lost = [(placement_id, image_id) for placement_id, image_id in before if placement_id in changes.removed and placement_id not in now]
+    if any(image_id is None for _, image_id in lost):
+        raise Failure("App Store Connect did not say which image a removed placement had")
+    again = Changes()
+    add_placements(client, localization, placement_type, group, limit, now, [image_id for _, image_id in lost if image_id], own, again)
+    for placement_id in own:
+        remove_placement(client, placement_id)
+    if lost:
+        # Only the images that came back need a place: after the one they followed before. The rest keeps the order it has now, which
+        # somebody else may have changed.
+        replaced = dict(zip([placement_id for placement_id, _ in lost], again.placed))
+        gone = {*changes.own, *changes.removed, *again.placed}
+        order = [placement_id for placement_id, _ in group_placements(client, localization, placement_type, group) if placement_id not in gone]
+        previous = None
+        for old_id, _ in before:
+            placement_id = replaced.get(old_id, old_id)
+            if old_id in replaced:
+                order.insert(order.index(previous) + 1 if previous else 0, placement_id)
+            if placement_id in order:
+                previous = placement_id
+        if len(order) > 1:
+            order_placements(client, localization, group, order)
+    return len(others)
+
+
+def library_images(client: Client, library: str) -> dict[str, tuple[str, str]]:
+    """checksum -> (image id, state) of the screenshots in the library that can be placed as they are."""
+    images, _ = client.get_all(f"/appAssetLibraries/{library}/images", limit="200", **{"filter[category]": SCREENSHOT_CATEGORY})
+    return {checksum: (image["id"], image["attributes"]["state"]) for image in images for checksum in [name_checksum(image["attributes"].get("fileName"))]
+            if checksum and image["attributes"].get("state") in USABLE_IMAGES}
 
 
 def screenshots(client: Client, root: Path, previews: Path, version_string: str, only: list[str], dry_run: bool,
-                targets: dict[str, tuple[str, set[tuple[int, int]]]] | None = None) -> None:
+                targets: dict[str, str] | None = None, only_targets: list[str] | None = None) -> None:
     targets = targets or PLATFORM_SCREENSHOT_TARGETS[client.platform]
-    app = find_app(client)
-    version = find_version(client, app, version_string)
-    if state(version) not in EDITABLE_STATES:
-        raise Failure(f"version {version_string} is {state(version)}; screenshots can change only while it is being prepared")
-    localizations = {r["attributes"]["locale"]: r for r in client.get(f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations", limit="200")}
+    unknown = sorted(set(only_targets or []) - set(targets))
+    if unknown:
+        raise Failure(f"unknown target {', '.join(unknown)} (expected one of: {', '.join(targets)})")
+    groups: dict[str, list[str]] = {}
+    for target, group in targets.items():
+        groups.setdefault(group, []).append(target)
+    if only_targets:  # a group is synced as a whole: leaving out one of its folders would remove that folder's screenshots
+        groups = {group: folders for group, folders in groups.items() if set(folders) & set(only_targets)}
     locales = [f.name for f in locale_dirs(root) if not only or f.name in only]
     missing = sorted(set(only) - set(locales))
     if missing:
         raise Failure(f"no folder for {', '.join(missing)}")
+    app = find_app(client)
+    version = find_version(client, app, version_string)
+    if state(version) not in EDITABLE_STATES:
+        raise Failure(f"version {version_string} is {state(version)}; screenshots can change only while it is being prepared")
+    specs = screenshot_specs(client)
+    unavailable = sorted(set(groups) - set(specs))
+    if unavailable:
+        raise Failure(f"App Store Connect no longer lists {', '.join(unavailable)}; update app-store-listing")
+    localizations = {r["attributes"]["locale"]: r for r in client.get(f"/appStoreVersions/{version['id']}/appStoreVersionLocalizations", limit="200")}
     print(f"{'dry run: ' if dry_run else ''}screenshots for {version_string} ({state(version)}) from {previews}")
-    # (label, localization, display type, set, current screenshots, files, reorder); everything is checked before the first write
+    local = {(locale, group): [f for target in folders for f in local_screenshots(previews, locale, target)]
+             for locale in locales for group, folders in groups.items()}
+    for group, folders in list(groups.items()):
+        if not any(local[locale, group] for locale in locales):
+            print(f"  {', '.join(folders)}: no renders (left alone)")
+            del groups[group]
+    # (label, localization, group, files, kept placements, placements to remove); everything is checked before the first write
     plan, problems = [], []
     for locale in locales:
-        for target, (display_type, _) in targets.items():
-            label = f"{locale} {target}"
-            files = local_screenshots(previews, locale, target)
+        current = None
+        for group, folders in groups.items():
+            label = f"{locale} {'+'.join(folders)}"
+            files = local[locale, group]
             if not files:
                 print(f"  {label}: no renders (App Store Connect shows the primary language's screenshots)")
                 continue
-            problems += check_screenshots(locale, target, files, targets=targets)
+            problems += check_screenshots(f"{locale}/{'+'.join(folders)}", files, *specs[group])
             if locale not in localizations:
                 problems.append(f"{locale}: no localization in {version_string}; run push first")
                 continue
-            current_set, current = screenshot_set(client, localizations[locale], display_type)
-            if set_matches(current, files):
-                processing = sum(delivery_state(s) == "UPLOAD_COMPLETE" for s in current)
-                print(f"  {label}: up to date" + (f" ({processing} still processing in App Store Connect)" if processing else ""))
+            if current is None:
+                current = current_screenshots(client, localizations[locale])
+            placed = current.get(group, [])
+            kept, removed = match_screenshots(placed, files)
+            states = {placement_id: image_state for placement_id, _, image_state in placed}
+            rejected = [path.name for (_, path, _), placement in zip(files, kept) if placement and states[placement] == "REJECTED"]
+            if rejected:
+                print(f"  {label}: App Review rejected {', '.join(rejected)}; {REJECTED_ADVICE}")
+            if kept == list(states):
+                processing = list(states.values()).count("UPLOAD_COMPLETE")
+                print(f"  {label}: {'nothing to change' if rejected else 'up to date'}"
+                      + (f" ({processing} still processing in App Store Connect)" if processing else ""))
                 continue
-            order = reordered_ids(current, files)
-            if order:
-                print(f"  {label}: reorder {len(order)} (nothing to upload)")
+            new = [name for (name, _, _), placement in zip(files, kept) if placement is None]
+            if new or removed:
+                print(f"  {label}: add {len(new)}, remove {len(removed)}, keep {len(files) - len(new)}" + (f" ({', '.join(new)})" if new else ""))
             else:
-                print(f"  {label}: replace {len(current)} with {len(files)} ({', '.join(n for n, _, _ in files)})")
-            plan.append((label, localizations[locale], display_type, current_set, current, files, order))
+                print(f"  {label}: reorder {len(files)} (nothing to upload)")
+            plan.append((label, localizations[locale], group, files, kept, removed))
     if problems:
         raise Failure("\n".join(problems))
-    if dry_run:
+    if dry_run or not plan:
         return
-    if plan:
-        _ = client.bearer  # ensure we have a freshly signed token before deleting any existing screenshots
-    uploaded = []  # every language is uploaded before waiting, so one slow image does not hold up the rest
-    for label, localization, display_type, current_set, current, files, order in plan:
-        if order:
-            client.request("PATCH", f"/appScreenshotSets/{current_set['id']}/relationships/appScreenshots",
-                           {"data": [{"type": "appScreenshots", "id": i} for i in order]}, retries=2)
-            print(f"  {label}: reordered {len(order)}")
-            continue
-        if current_set is None:
-            current_set = client.request("POST", "/appScreenshotSets", {"data": {
-                "type": "appScreenshotSets", "attributes": {"screenshotDisplayType": display_type},
-                "relationships": {"appStoreVersionLocalization": {"data": {"type": "appStoreVersionLocalizations", "id": localization["id"]}}}}})["data"]
-        for screenshot in current:
-            client.request("DELETE", f"/appScreenshots/{screenshot['id']}")
-        ids = [upload_screenshot(client, current_set["id"], name, path, checksum) for name, path, checksum in files]
-        client.request("PATCH", f"/appScreenshotSets/{current_set['id']}/relationships/appScreenshots",
-                       {"data": [{"type": "appScreenshots", "id": i} for i in ids]}, retries=2)
-        uploaded += ids
-        print(f"  {label}: uploaded {len(ids)}")
-    if not uploaded:
-        return
-    print(f"waiting for App Store Connect to process {len(uploaded)} screenshots")
-    failed, pending = wait_for_processing(client, uploaded)
-    if pending:
-        print(f"  {len(pending)} still processing; run with --dry-run later: it reports them until they finish", file=sys.stderr)
-    if failed:
-        raise Failure("; ".join(failed) + "; run the command again to replace those sets")
+    # Every image is in the library and processed before the first placement changes, so a failed upload leaves the listing as it was.
+    # An image is uploaded once, however many languages show it, and one that an earlier run uploaded is used again.
+    needed = {checksum: (name, path) for _, _, _, files, kept, _ in plan
+              for (name, path, checksum), placement in zip(files, kept) if placement is None}
+    images: dict[str, str] = {}
+    if needed:
+        library = client.request("GET", f"/apps/{app}/assetLibrary", retries=2)["data"]["id"]
+        available = library_images(client, library)
+        waiting = {}
+        for checksum, (name, path) in needed.items():
+            image_id, image_state = available.get(checksum, (None, None))
+            if image_id is None:
+                image_id = upload_image(client, library, name, path, SCREENSHOT_CATEGORY)
+            images[checksum] = image_id
+            if image_state is None or image_state in IMAGE_PROCESSING:
+                waiting[image_id] = name
+        if waiting:
+            print(f"waiting for App Store Connect to process {len(waiting)} screenshots", flush=True)
+        failed = wait_for_images(client, waiting)
+        if failed:
+            raise Failure("; ".join(failed) + "; no screenshots were changed, run the command again")
+    for label, localization, group, files, kept, removed in plan:
+        added = iter(replace_placements(client, label, localization, "APP_SCREENSHOT", group, specs[group][1],
+                                        [images[checksum] for (_, _, checksum), placement in zip(files, kept) if placement is None], removed))
+        order = [placement or next(added) for placement in kept]
+        others = [placement_id for placement_id, _ in group_placements(client, localization, "APP_SCREENSHOT", group) if placement_id not in {*order, *removed}]
+        order_placements(client, localization, group, order + others)
+        print(f"  {label}: placed {kept.count(None)}, removed {len(removed)}, {len(order)} in order"
+              + (f"; left {len(others)} that somebody else added meanwhile, which the next run removes" if others else ""))
 
 
 # Header and search results art: one image per placement per localization, kept in the app's Asset Library
@@ -573,12 +797,11 @@ BANNER_PLACEMENTS = {
     "header": ("PRODUCT_PAGE_HEADER_ASSET", {(3840, 1646)}),
     "search": ("APP_STORE_SEARCH_RESULTS_ASSET", {(w, w * 2 // 3) for w in range(1920, 3841, 3)}),
 }
-BANNER_PROCESSING = {"AWAITING_UPLOAD", "UPLOAD_COMPLETE"}
 
 
 def banner_name(kind: str, path: Path) -> str:
     # the checksum in the name is how a later run recognises an image that is already in place
-    return f"{kind}-{hashlib.md5(path.read_bytes()).hexdigest()[:12]}.png"
+    return f"{kind}-{digest(path)}.png"
 
 
 def current_banners(client: Client, localization: dict) -> dict[str, tuple[dict, dict | None]]:
@@ -591,48 +814,6 @@ def current_banners(client: Client, localization: dict) -> dict[str, tuple[dict,
                 included = client.request("GET", f"/appAssetLibraryPlacements/{placement['id']}", retries=2, include="image").get("included") or []
                 found[kind] = (placement, included[0] if included else None)
     return found
-
-
-def upload_banner(client: Client, library: str, name: str, path: Path) -> str:
-    data = path.read_bytes()
-    started = time.time()
-    print(f"    {name}: uploading {len(data) / 1e6:.1f} MB", flush=True)
-    reserved = client.request("POST", "/appAssetLibraryImages", {"data": {
-        "type": "appAssetLibraryImages", "attributes": {"category": "CREATIVE_ASSETS", "fileName": name, "fileSize": len(data)},
-        "relationships": {"assetLibrary": {"data": {"type": "appAssetLibraries", "id": library}}}}})["data"]
-    for operation in reserved["attributes"]["uploadOperations"]:
-        part = data[operation["offset"]:operation["offset"] + operation["length"]]
-        headers = {h["name"]: h["value"] for h in operation.get("requestHeaders") or []}
-        req = urllib.request.Request(operation["url"], data=part, method=operation["method"], headers=headers)
-        try:
-            urllib.request.urlopen(req, timeout=120).close()
-        except (urllib.error.URLError, TimeoutError) as error:
-            raise Failure(f"uploading {name}: {getattr(error, 'reason', error)}; run the command again") from None
-    client.request("PATCH", f"/appAssetLibraryImages/{reserved['id']}", {"data": {
-        "type": "appAssetLibraryImages", "id": reserved["id"], "attributes": {"uploaded": True}}}, retries=2)
-    print(f"    {name}: uploaded in {time.time() - started:.0f} s", flush=True)
-    return reserved["id"]
-
-
-def wait_for_banners(client: Client, names: dict[str, str], timeout: float = 1800) -> list[str]:
-    """Processing a single image can take minutes, so every image is uploaded before any is waited for."""
-    pending, problems, started = dict(names), [], time.time()
-    while pending:
-        for image_id, name in sorted(pending.items()):
-            image = client.request("GET", f"/appAssetLibraryImages/{image_id}", retries=2)["data"]["attributes"]
-            status = image.get("state")
-            if status in BANNER_PROCESSING:
-                continue
-            del pending[image_id]
-            print(f"    {name}: {status} after {time.time() - started:.0f} s ({len(pending)} left)", flush=True)
-            if "FAIL" in str(status):
-                problems.append(f"{name}: processing failed ({status}) {json.dumps(image.get('stateDetails') or '')}")
-        if pending and time.time() - started > timeout:
-            raise Failure(f"{len(pending)} images still processing after {timeout / 60:.0f} minutes; run the command again later "
-                          "(already uploaded images are uploaded again, since they are not placed yet)")
-        if pending:
-            time.sleep(10)
-    return problems
 
 
 def banners(client: Client, root: Path, art: Path, version_string: str, only: list[str], dry_run: bool) -> None:
@@ -666,7 +847,8 @@ def banners(client: Client, root: Path, art: Path, version_string: str, only: li
             name = banner_name(kind, path)
             placement, image = current.get(kind, (None, None))
             if image and image["attributes"].get("fileName") == name:
-                print(f"  {locale} {kind}: up to date ({image['attributes'].get('state')})")
+                image_state = image["attributes"].get("state")
+                print(f"  {locale} {kind}: " + (f"App Review rejected it; {REJECTED_ADVICE}" if image_state == "REJECTED" else f"up to date ({image_state})"))
                 continue
             print(f"  {locale} {kind}: {'replace' if placement else 'add'} {name}")
             plan.append((locale, kind, placement_type, localizations[locale], placement, name, path))
@@ -675,19 +857,14 @@ def banners(client: Client, root: Path, art: Path, version_string: str, only: li
     if dry_run or not plan:
         return
     library = client.request("GET", f"/apps/{app}/assetLibrary")["data"]["id"]
-    uploaded = [(item, upload_banner(client, library, item[5], item[6])) for item in plan]
+    uploaded = [(item, upload_image(client, library, item[5], item[6], "CREATIVE_ASSETS")) for item in plan]
     print(f"waiting for App Store Connect to process {len(uploaded)} images", flush=True)
-    failed = wait_for_banners(client, {image_id: item[5] for item, image_id in uploaded})
+    failed = wait_for_images(client, {image_id: item[5] for item, image_id in uploaded})
     if failed:
         raise Failure("; ".join(failed) + "; nothing was placed for those, run the command again")
     for (locale, kind, placement_type, localization, placement, name, path), image_id in uploaded:
-        if placement:  # placements cannot be edited, only replaced
-            client.request("DELETE", f"/appAssetLibraryPlacements/{placement['id']}")
-        client.request("POST", "/appAssetLibraryPlacements", {"data": {
-            "type": "appAssetLibraryPlacements",
-            "attributes": {"placementType": placement_type, "placementGroup": "DEFAULT_PROFILE"},
-            "relationships": {"appStoreVersionLocalization": {"data": {"type": "appStoreVersionLocalizations", "id": localization["id"]}},
-                              "image": {"data": {"type": "appAssetLibraryImages", "id": image_id}}}}})
+        # placements cannot be edited, only replaced, and there is room for one
+        replace_placements(client, f"{locale} {kind}", localization, placement_type, "DEFAULT_PROFILE", 1, [image_id], [placement["id"]] if placement else [])
         print(f"  {locale} {kind}: placed {name}")
 
 
@@ -711,6 +888,8 @@ def main(argv: list[str]) -> int:
     shots_parser.add_argument("--previews", type=Path, required=True,
                               help="store-previews output folder (<locale>/<target>/NN_*.png)")
     shots_parser.add_argument("--locale", action="append", default=[])
+    shots_parser.add_argument("--target", action="append", default=[],
+                              help="sync only this target folder's screenshots (iPhone Duo: always both displays)")
     shots_parser.add_argument("--dry-run", action="store_true")
     banners_parser = commands.add_parser("banners")
     banners_parser.add_argument("--version", required=True)
@@ -732,7 +911,8 @@ def main(argv: list[str]) -> int:
         if args.command == "screenshots":
             client, conf = connect(conf_path, args.platform)
             targets = screenshot_targets_for(client.platform, conf)
-            screenshots(client, root, args.previews.expanduser(), args.version, args.locale, args.dry_run, targets=targets)
+            screenshots(client, root, args.previews.expanduser(), args.version, args.locale, args.dry_run, targets=targets,
+                        only_targets=args.target)
             return 0
         problems = check(root)
         for problem in problems:
