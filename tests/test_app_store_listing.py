@@ -1,4 +1,7 @@
 """Offline tests for app_store_listing.py."""
+import contextlib
+import hashlib
+import io
 import subprocess
 import sys
 import tempfile
@@ -111,56 +114,38 @@ class ScreenshotTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0\0\0\x0dIHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x06\0\0\0")
 
-    def test_ios_order_size_and_limit(self):
-        ios_targets = listing.screenshot_targets_for("IOS")
+    def test_local_files_order_size_and_limit(self):
+        sizes = {(1290, 2796), (1320, 2868)}
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "de-DE" / "iphone-6.9-lg"
             self.png(folder / "02_4.png", 1320, 2868)
-            self.png(folder / "01_1.png", 1320, 2868)
+            self.png(folder / "01_1.png", 1290, 2796)
             (folder / "notes.txt").write_text("x")
             files = listing.local_screenshots(Path(tmp), "de-DE", "iphone-6.9-lg")
-            self.assertEqual([name for name, _, _ in files], ["01_1.png", "02_4.png"])
-            self.assertEqual(listing.check_screenshots("de-DE", "iphone-6.9-lg", files, targets=ios_targets), [])
+            self.assertEqual([path.name for _, path, _ in files], ["01_1.png", "02_4.png"])
+            name, path, checksum = files[0]
+            self.assertEqual((name, checksum), (f"iphone-6.9-lg-01_1-{checksum}.png", listing.digest(path)))
+            self.assertEqual(listing.name_checksum({"attributes": {"fileName": name}}), checksum)
+            self.assertIsNone(listing.name_checksum({"attributes": {"fileName": "01_1.png"}}))
+            self.assertEqual(listing.check_screenshots("de-DE/iphone-6.9-lg", files, sizes, 2), [])
+            self.assertEqual(listing.check_screenshots("de-DE/iphone-6.9-lg", files, sizes, 1), ["de-DE/iphone-6.9-lg: 2 screenshots, limit 1"])
             self.assertEqual(listing.local_screenshots(Path(tmp), "fi", "iphone-6.9-lg"), [])
-            self.assertEqual(listing.local_screenshots(Path(tmp), "de-DE", "ipad-13"), [])
             self.png(folder / "03_2.png", 2048, 2732)
-            self.assertEqual(
-                listing.check_screenshots("de-DE", "iphone-6.9-lg", listing.local_screenshots(Path(tmp), "de-DE", "iphone-6.9-lg"), targets=ios_targets),
-                ["de-DE/iphone-6.9-lg/03_2.png: 2048x2732, not a APP_IPHONE_67 size"])
-            self.assertEqual(listing.check_screenshots("de-DE", "ipad-13", [("03_2.png", folder / "03_2.png", "x")], targets=ios_targets), [])
-            for index in range(4, 12):
-                self.png(folder / f"{index:02}_x.png", 1320, 2868)
-            self.assertIn("de-DE/iphone-6.9-lg: 11 screenshots, limit 10",
-                          listing.check_screenshots("de-DE", "iphone-6.9-lg", listing.local_screenshots(Path(tmp), "de-DE", "iphone-6.9-lg"), targets=ios_targets))
+            files = listing.local_screenshots(Path(tmp), "de-DE", "iphone-6.9-lg")
+            self.assertEqual(listing.check_screenshots("de-DE/iphone-6.9-lg", files, sizes, 10),
+                             ["de-DE/iphone-6.9-lg/03_2.png: 2048x2732, not one of 1290x2796, 1320x2868"])
 
-    def test_macos_screenshot_sizes(self):
-        mac_targets = listing.screenshot_targets_for("MAC_OS")
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp) / "en-US" / "mac-16"
-            self.png(folder / "01_main.png", 2880, 1800)
-            files = listing.local_screenshots(Path(tmp), "en-US", "mac-16")
-            self.assertEqual(listing.check_screenshots("en-US", "mac-16", files, targets=mac_targets), [])
-            self.png(folder / "02_bad.png", 1920, 1080)
-            self.assertEqual(
-                listing.check_screenshots("en-US", "mac-16", listing.local_screenshots(Path(tmp), "en-US", "mac-16"), targets=mac_targets),
-                ["en-US/mac-16/02_bad.png: 1920x1080, not a APP_DESKTOP size"])
+    def test_match_keeps_placed_images(self):
+        files = [("a", Path("a"), "c1"), ("b", Path("b"), "c2")]
+        self.assertEqual(listing.match_screenshots([("p1", "c1", False), ("p2", "c2", False)], files), (["p1", "p2"], []))
+        self.assertEqual(listing.match_screenshots([("p2", "c2", False), ("p1", "c1", False)], files), (["p1", "p2"], []))
+        self.assertEqual(listing.match_screenshots([("p1", "c1", False), ("p3", None, False)], files), (["p1", None], ["p3"]))
+        # the same image twice needs two placements
+        self.assertEqual(listing.match_screenshots([("p1", "c1", False)], [files[0], files[0]]), (["p1", None], []))
 
-    def test_set_matches_and_reorder(self):
-        def shot(sid, name, checksum, state="COMPLETE"):
-            return {"id": sid, "attributes": {"fileName": name, "sourceFileChecksum": checksum, "assetDeliveryState": {"state": state}}}
-        files = [("01_1.png", Path("a"), "c1"), ("02_4.png", Path("b"), "c2")]
-        self.assertTrue(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", "c2")], files))
-        # Renamed files with the same checksums in the same order still match (e.g. after an in-place reorder)
-        self.assertTrue(listing.set_matches([shot("1", "old_a.png", "c1"), shot("2", "old_b.png", "c2")], files))
-        self.assertTrue(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", None, "UPLOAD_COMPLETE")], files))
-        self.assertFalse(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", None, "AWAITING_UPLOAD")], files))
-        self.assertFalse(listing.set_matches([shot("1", "01_1.png", "c1"), shot("2", "02_4.png", "old")], files))
-        self.assertFalse(listing.set_matches([shot("2", "02_4.png", "c2"), shot("1", "01_1.png", "c1")], files))
-        self.assertFalse(listing.set_matches([shot("1", "01_1.png", "c1")], files))
-        # Reorder-without-upload detects swapped checksums and returns the target id order
-        self.assertEqual(listing.reordered_ids([shot("2", "02_4.png", "c2"), shot("1", "01_1.png", "c1")], files), ["1", "2"])
-        self.assertIsNone(listing.reordered_ids([shot("2", "02_4.png", None, "UPLOAD_COMPLETE"), shot("1", "01_1.png", "c1")], files))
-        self.assertIsNone(listing.reordered_ids([shot("1", "01_1.png", "c1")], files))
+    def test_mac_target_override(self):
+        self.assertEqual(listing.screenshot_targets_for("MAC_OS", {"SCREENSHOT_TARGET": "mac-14"}), {"mac-14": "MAC_PROFILE"})
+        self.assertEqual(listing.screenshot_targets_for("MAC_OS"), {"mac-16": "MAC_PROFILE"})
 
     def test_not_png(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,6 +153,247 @@ class ScreenshotTests(unittest.TestCase):
             path.write_bytes(b"GIF89a" + b"\0" * 20)
             with self.assertRaises(listing.Failure):
                 listing.png_size(path)
+
+
+class FakeStore(listing.Client):
+    """Answers like App Store Connect for one app with an editable version 2.0, and enforces the rules the sync depends on."""
+    SPECS = {"IPHONE_DYNAMIC_ISLAND_LARGE_PROFILE": [(1320, 2868)], "IPAD_13_PROFILE": [(2064, 2752)],
+             "IPHONE_DUO_PROFILE": [(1398, 2034), (2853, 2007)]}
+
+    def __init__(self, locales=("en-US",), page=200):
+        super().__init__(lambda: "tok", "com.example.app")
+        self.locales, self.page = list(locales), page
+        self.images: dict[str, dict] = {}
+        self.placements: dict[str, dict] = {}  # insertion order is display order
+        self.old_sets: dict[str, list[dict]] = {}
+        self.version_state = "PREPARE_FOR_SUBMISSION"
+        self.processed_state = "PREPARE_FOR_SUBMISSION"
+        self.writes: list[str] = []
+        self.count = 0
+
+    def new_id(self, kind):
+        self.count += 1
+        return f"{kind}{self.count}"
+
+    def add(self, locale, group, name, size=1, state="APPROVED"):
+        image = self.new_id("image")
+        self.images[image] = {"fileName": name, "fileSize": size, "state": state}
+        placement = self.new_id("placement")
+        self.placements[placement] = {"locale": locale, "group": group, "type": "APP_SCREENSHOT", "image": image}
+        return placement
+
+    def shown(self, locale, group):
+        return [self.images[p["image"]]["fileName"] for p in self.placements.values() if (p["locale"], p["group"]) == (locale, group)]
+
+    def paged(self, path, resources, query, included=()):
+        start = int(query.get("cursor", 0))
+        following = {"next": f"{listing.API}{path}?cursor={start + self.page}"} if start + self.page < len(resources) else {}
+        return {"data": resources[start:start + self.page], "included": list(included), "links": following}
+
+    def request(self, method, path, body=None, retries=0, **query):
+        path, _, cursor = path.partition("?cursor=")
+        if cursor:
+            query["cursor"] = cursor
+        if method != "GET":
+            self.writes.append(f"{method} {path.split('/')[1]}")
+        parts = path.strip("/").split("/")
+        data = (body or {}).get("data", {})
+        if path == "/apps":
+            return {"data": [{"id": "app"}]}
+        if path == "/apps/app/appStoreVersions":
+            return {"data": [{"id": "v", "attributes": {"versionString": "2.0", "appVersionState": self.version_state}}]}
+        if path == "/appStoreVersions/v/appStoreVersionLocalizations":
+            return {"data": [{"id": locale, "attributes": {"locale": locale}} for locale in self.locales]}
+        if path == "/apps/app/assetLibrary":
+            return {"data": {"id": "library"}}
+        if path == "/appAssetLibraryRefData":
+            return {"data": [{"attributes": {
+                "imageSpecs": [{"specId": f"{w}x{h}", "dimensions": {"maxWidth": w, "maxHeight": h}} for sizes in self.SPECS.values() for w, h in sizes],
+                "placementTypes": [{"placementTypeId": "APP_SCREENSHOT", "specMappings": [
+                    {"placementGroupId": group, "specs": [f"{w}x{h}" for w, h in sizes]} for group, sizes in self.SPECS.items()]}],
+                "features": [{"featureId": "APP_STORE_VERSIONS", "placementPolicies": [
+                    {"placementType": "APP_SCREENSHOT", "groupLimits": [{"groupIds": list(self.SPECS), "maxCount": 10}]}]}]}}]}
+        if parts[-1] == "appScreenshotSets":
+            return {"data": [{"id": parts[1]}] if parts[1] in self.old_sets else []}
+        if parts[-1] == "appScreenshots":
+            return {"data": [{"attributes": attributes} for attributes in self.old_sets[parts[1]]]}
+        if parts[0] == "appStoreVersionLocalizations" and parts[-1] == "placements":
+            found = [{"id": i, "attributes": {"placementGroup": p["group"], "placementType": p["type"]},
+                      "relationships": {"image": {"data": {"id": p["image"]}}}} for i, p in self.placements.items() if p["locale"] == parts[1]]
+            return self.paged(path, found, query, [{"id": i, "attributes": a} for i, a in self.images.items()])
+        if path == "/appAssetLibraries/library/images":
+            return self.paged(path, [{"id": i, "attributes": a} for i, a in self.images.items()], query)
+        if (method, path) == ("POST", "/appAssetLibraryImages"):
+            image = self.new_id("image")
+            self.images[image] = {"state": "AWAITING_UPLOAD", **data["attributes"]}
+            return {"data": {"id": image, "attributes": {"uploadOperations": []}}}
+        if parts[0] == "appAssetLibraryImages":
+            if method == "PATCH":
+                self.images[parts[1]]["state"] = self.processed_state
+            return {"data": {"id": parts[1], "attributes": self.images[parts[1]]}}
+        if (method, path) == ("POST", "/appAssetLibraryPlacements"):
+            attributes, relationships = data["attributes"], data["relationships"]
+            locale, image = relationships["appStoreVersionLocalization"]["data"]["id"], relationships["image"]["data"]["id"]
+            if self.images[image]["state"] not in listing.USABLE_IMAGES - {"UPLOAD_COMPLETE"}:
+                raise AssertionError("placed an image that is not processed")
+            if len(self.shown(locale, attributes["placementGroup"])) >= 10:
+                raise AssertionError("placed more than the group takes")
+            placement = self.new_id("placement")
+            self.placements[placement] = {"locale": locale, "group": attributes["placementGroup"], "type": attributes["placementType"], "image": image}
+            return {"data": {"id": placement}}
+        if method == "DELETE" and parts[0] == "appAssetLibraryPlacements":
+            del self.placements[parts[1]]
+            return {}
+        if (method, path) == ("POST", "/appAssetLibraryPlacementOrderingRequests"):
+            order = [p["id"] for p in data["relationships"]["orderedPlacements"]["data"]]
+            locale, group = data["relationships"]["appStoreVersionLocalization"]["data"]["id"], data["attributes"]["placementGroup"]
+            if sorted(order) != sorted(i for i, p in self.placements.items() if (p["locale"], p["group"]) == (locale, group)):
+                raise AssertionError("ordered other placements than the group's")
+            self.placements.update({i: self.placements.pop(i) for i in order})
+            return {"data": {"id": "order"}}
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+class ScreenshotSyncTests(unittest.TestCase):
+    PHONE, DUO = "IPHONE_DYNAMIC_ISLAND_LARGE_PROFILE", "IPHONE_DUO_PROFILE"
+    SIZES = {"iphone-6.9-lg": (1320, 2868), "ipad-13": (2064, 2752), "iphone-duo-outer": (1398, 2034), "iphone-duo-inner": (2853, 2007)}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.previews = Path(tmp.name) / "listing", Path(tmp.name) / "previews"
+
+    def render(self, locale, target, *images):
+        """One file per image, 01_x.png and so on; the same text is the same image."""
+        (self.root / locale).mkdir(parents=True, exist_ok=True)
+        folder = self.previews / locale / target
+        for old in folder.glob("*.png") if folder.is_dir() else []:
+            old.unlink()
+        for number, image in enumerate(images, 1):
+            path = folder / f"{number:02}_x.png"
+            ScreenshotTests.png(path, *self.SIZES[target])
+            path.write_bytes(path.read_bytes() + image.encode())
+        return [name for name, _, _ in listing.local_screenshots(self.previews, locale, target)]
+
+    def sync(self, store, locales=(), dry_run=False, **options):
+        store.writes.clear()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            listing.screenshots(store, self.root, self.previews, "2.0", list(locales), dry_run, **options)
+        return output.getvalue()
+
+    def test_uploads_both_duo_displays_into_one_group(self):
+        store = FakeStore()
+        names = self.render("en-US", "iphone-duo-outer", "a", "b") + self.render("en-US", "iphone-duo-inner", "c", "d")
+        self.assertIn("add 4, remove 0, keep 0", self.sync(store, dry_run=True))
+        self.assertEqual((store.writes, store.placements), ([], {}))
+        self.sync(store)
+        self.assertEqual(store.shown("en-US", self.DUO), names)
+        self.assertIn("up to date", self.sync(store))
+        self.assertEqual(store.writes, [])
+
+    def test_group_limit_counts_both_duo_displays(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-duo-outer", *"abcdef")
+        self.render("en-US", "iphone-duo-inner", *"ghijkl")
+        with self.assertRaisesRegex(listing.Failure, r"en-US/iphone-duo-outer\+iphone-duo-inner: 12 screenshots, limit 10"):
+            self.sync(store)
+        self.assertEqual(store.writes, [])
+        # the other devices can still be synced, and one display never goes without the other
+        names = self.render("en-US", "iphone-6.9-lg", "a")
+        self.sync(store, only_targets=["iphone-6.9-lg"])
+        self.assertEqual(store.shown("en-US", self.PHONE), names)
+        with self.assertRaisesRegex(listing.Failure, "12 screenshots"):
+            self.sync(store, only_targets=["iphone-duo-inner"])
+        with self.assertRaisesRegex(listing.Failure, "unknown target iphone"):
+            self.sync(store, only_targets=["iphone"])
+
+    def test_replaces_only_what_changed_in_a_full_group(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
+        self.sync(store)
+        names = self.render("en-US", "iphone-6.9-lg", *"abXdefghij")
+        self.assertIn("add 1, remove 1, keep 9", self.sync(store))
+        self.assertEqual([name.split("-")[-1] for name in store.shown("en-US", self.PHONE)], [name.split("-")[-1] for name in names])
+        self.assertEqual(store.writes.count("POST appAssetLibraryImages"), 1)
+
+    def test_reorders_without_uploading(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", "a", "b", "c")
+        self.sync(store)
+        first = store.shown("en-US", self.PHONE)
+        self.render("en-US", "iphone-6.9-lg", "c", "a", "b")
+        self.assertIn("reorder 3", self.sync(store))
+        self.assertEqual(store.writes, ["POST appAssetLibraryPlacementOrderingRequests"])
+        self.assertEqual(store.shown("en-US", self.PHONE), [first[2], first[0], first[1]])
+
+    def test_uploads_an_image_once_for_every_language(self):
+        store = FakeStore(["de-DE", "en-GB", "en-US"], page=1)
+        for locale in ("en-GB", "en-US"):
+            self.render(locale, "iphone-6.9-lg", "a", "b")
+        self.sync(store, ["en-US"])
+        self.sync(store)  # found in the library, on a later page
+        self.assertNotIn("POST appAssetLibraryImages", store.writes)
+        self.assertEqual(store.shown("en-GB", self.PHONE), store.shown("en-US", self.PHONE))
+        self.assertEqual(len(store.images), 2)
+
+    def test_failed_processing_changes_nothing_and_is_uploaded_again(self):
+        store = FakeStore()
+        old = store.add("en-US", self.PHONE, "old.png")
+        names = self.render("en-US", "iphone-6.9-lg", "a")
+        store.processed_state = "FAILED"
+        with self.assertRaisesRegex(listing.Failure, "processing failed"):
+            self.sync(store)
+        self.assertEqual(list(store.placements), [old])
+        store.processed_state = "PREPARE_FOR_SUBMISSION"
+        self.sync(store)
+        self.assertEqual(store.shown("en-US", self.PHONE), names)
+
+    def test_recognises_uploads_from_before_names_had_checksums(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", "a", "b")
+        files = [path for _, path, _ in listing.local_screenshots(self.previews, "en-US", "iphone-6.9-lg")]
+        old = [{"fileName": f.name, "fileSize": f.stat().st_size, "sourceFileChecksum": hashlib.md5(f.read_bytes()).hexdigest()} for f in files]
+        for attributes in old:
+            store.add("en-US", self.PHONE, attributes["fileName"], attributes["fileSize"])
+        store.old_sets["en-US"] = old
+        self.assertIn("up to date", self.sync(store))
+        # same name and size, other content
+        old[1]["sourceFileChecksum"] = "0" * 32
+        self.assertIn("add 1, remove 1, keep 1", self.sync(store, dry_run=True))
+        # two different images that cannot be told apart, and no checksums at all: upload again
+        store.old_sets["en-US"] = [{**old[0], "sourceFileChecksum": "1" * 32}, old[0], old[1]]
+        self.assertIn("add 2, remove 2, keep 0", self.sync(store, dry_run=True))
+        store.old_sets.clear()
+        self.assertIn("add 2, remove 2, keep 0", self.sync(store, dry_run=True))
+
+    def test_leaves_devices_and_languages_without_renders_alone(self):
+        store = FakeStore(["de-DE", "en-US"])
+        store.add("en-US", "IPAD_13_PROFILE", "old.png")
+        self.render("en-US", "iphone-6.9-lg", "a")
+        (self.root / "de-DE").mkdir()
+        output = self.sync(store)
+        self.assertIn("ipad-13: no renders (left alone)", output)
+        self.assertIn("de-DE iphone-6.9-lg: no renders", output)
+        self.assertEqual(store.shown("en-US", "IPAD_13_PROFILE"), ["old.png"])
+
+    def test_needs_an_editable_version_and_a_localization(self):
+        store = FakeStore(["en-US"])
+        self.render("fi", "iphone-6.9-lg", "a")
+        with self.assertRaisesRegex(listing.Failure, "fi: no localization in 2.0"):
+            self.sync(store)
+        store.version_state = "READY_FOR_DISTRIBUTION"
+        with self.assertRaisesRegex(listing.Failure, "only while it is being prepared"):
+            self.sync(store)
+        self.assertEqual(store.writes, [])
+
+
+class PagingTests(unittest.TestCase):
+    def test_token_is_sent_only_to_the_api(self):
+        client = listing.Client(lambda: "tok", "com.example.app")
+        client.request = lambda *_, **__: {"data": [], "links": {"next": "https://example.com/v1/apps?cursor=1"}}
+        with self.assertRaisesRegex(listing.Failure, "unexpected next page"):
+            client.get_all("/apps")
 
 
 class ConfTests(unittest.TestCase):

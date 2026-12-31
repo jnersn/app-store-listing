@@ -51,6 +51,7 @@ app-store-listing push --version 1.4.0 --dry-run                      # preview 
 app-store-listing push --version 1.4.0 [--locale de-DE ...]           # create missing locales & update changed fields
 app-store-listing screenshots --version 1.4.0 --previews ./previews --dry-run
 app-store-listing screenshots --version 1.4.0 --previews ./previews   # checksum-diffed screenshot sync
+app-store-listing screenshots --version 1.4.0 --previews ./previews --target iphone-duo-outer   # one device only
 app-store-listing banners --version 1.4.0 --art ./banners --dry-run
 app-store-listing banners --version 1.4.0 --art ./banners             # header & search results art sync
 ```
@@ -59,13 +60,21 @@ app-store-listing banners --version 1.4.0 --art ./banners             # header &
 
 Expects `<previews>/<locale>/<target>/*.png` (the output layout of `store-previews`):
 
-- **`IOS`**: `iphone-6.9-lg` (`APP_IPHONE_67`) and `ipad-13` (`APP_IPAD_PRO_3GEN_129`)
-- **`MAC_OS`**: `mac-16` (`APP_DESKTOP`, or override with `SCREENSHOT_TARGET` in `app-store.conf`)
+| Platform | Target folder | App Store Connect group |
+|---|---|---|
+| `IOS` | `iphone-6.9-lg` | `IPHONE_DYNAMIC_ISLAND_LARGE_PROFILE` |
+| `IOS` | `ipad-13` | `IPAD_13_PROFILE` |
+| `IOS` | `iphone-duo-outer`, `iphone-duo-inner` | `IPHONE_DUO_PROFILE` |
+| `MAC_OS` | `mac-16` (or `SCREENSHOT_TARGET` in `app-store.conf`) | `MAC_PROFILE` |
 
-Only sets whose image checksums or order differ are touched:
+Screenshots go through App Store Connect's [App Asset Library](https://developer.apple.com/documentation/appstoreconnectapi/understanding-the-app-asset-library). The accepted sizes and the limit of each group are read from App Store Connect on every run.
 
-- If a set already holds the exact same images (by MD5 checksum) in a different order, it is reordered in place via `PATCH` without re-uploading.
-- Otherwise, every local image is validated and a fresh API token is signed before any remote screenshots are deleted, and all languages are uploaded before waiting for App Store Connect to process them. Note that because App Store Connect caps each set at 10 screenshots, replacing a set deletes the old screenshots before uploading the new ones; if a network error interrupts an upload midway, re-run the command to finish replacing that set.
+- iPhone Duo has one group for both displays, so its limit (10 on 2026-12-31) counts the outer and inner screenshots together. The outer ones come first.
+- `--target` (repeatable) syncs only the group that folder belongs to. For iPhone Duo that is always both displays.
+- Only what differs is touched: unchanged screenshots stay in place, a new order needs no upload, and an image that several languages share is uploaded once.
+- Every image is uploaded and processed before the first screenshot is replaced, so a failed upload leaves the listing as it was. Run the command again to continue: images that already arrived are used.
+- The library reports no checksum, so uploads are named `<target>-<file>-<checksum>.png`. For screenshots uploaded by 0.1.0 the checksum still comes from the deprecated screenshot sets; once Apple removes those, such screenshots are uploaded once more.
+- Replaced images stay in the library, where earlier versions may still show them.
 
 ### Banners
 
