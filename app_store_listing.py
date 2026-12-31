@@ -72,6 +72,10 @@ class Failure(Exception):
     pass
 
 
+class NotFound(Failure):
+    """What the request is about does not exist (any more)."""
+
+
 class Unanswered(Failure):
     """No clear answer to a request, so it may have been carried out."""
 
@@ -239,7 +243,8 @@ class Client:
                 details = "; ".join(e.get("detail") or e.get("title", "") for e in json.loads(error.read()).get("errors", []))
             except ValueError:
                 details = ""
-            raise (Unanswered if error.code >= 500 else Failure)(f"{method} {path}: HTTP {error.code} {details}".rstrip()) from None
+            kind = Unanswered if error.code >= 500 else NotFound if error.code == 404 else Failure
+            raise kind(f"{method} {path}: HTTP {error.code} {details}".rstrip()) from None
         except (OSError, http.client.HTTPException) as error:
             if retries:
                 time.sleep(2)
@@ -573,8 +578,13 @@ def group_placements(client: Client, localization: dict, placement_type: str, gr
             for p in placements if p["attributes"]["placementGroup"] == group]
 
 
-def remove_placement(client: Client, placement_id: str) -> None:
-    client.request("DELETE", f"/appAssetLibraryPlacements/{placement_id}")
+def remove_placement(client: Client, placement_id: str) -> bool:
+    """False when somebody else had removed it already."""
+    try:
+        client.request("DELETE", f"/appAssetLibraryPlacements/{placement_id}")
+    except NotFound:
+        return False
+    return True
 
 
 def order_placements(client: Client, localization: dict, group: str, order: list[str]) -> None:
@@ -588,25 +598,37 @@ class Changes:
     """What one run did to a group, so that undoing it leaves alone what somebody else changed at the same time."""
 
     def __init__(self) -> None:
-        self.added: list[str] = []
-        self.removed: list[str] = []  # also when the answer to the removal was lost
-        self.unanswered: str | None = None  # the image of a placement that may have been made
+        self.placed: list[str] = []  # the placements that show the new images, in their order
+        self.own: list[str] = []  # those of them that this run certainly made
+        self.removed: list[str] = []
 
 
-def add_placements(client: Client, localization: dict, placement_type: str, group: str, limit: int, count: int, image_ids: list[str],
+def add_placements(client: Client, localization: dict, placement_type: str, group: str, limit: int, known: list[str], image_ids: list[str],
                    obsolete: list[str], changes: Changes) -> None:
-    """Places the images in a group that holds `count` now. A full group takes no more, so there an obsolete placement goes just before
-    each new one, and is taken off the `obsolete` list."""
+    """Places the images in a group that holds the `known` placements now. A full group takes no more, so there an obsolete placement goes
+    just before each new one, and is taken off the `obsolete` list."""
+    count = len(known)
     for image_id in image_ids:
         if count >= limit and obsolete:
-            changes.removed.append(obsolete.pop(0))
-            remove_placement(client, changes.removed[-1])
+            placement_id = obsolete.pop(0)
+            try:
+                if remove_placement(client, placement_id):
+                    changes.removed.append(placement_id)
+            except Unanswered:
+                changes.removed.append(placement_id)
+                raise
             count -= 1
         try:
-            changes.added.append(place_image(client, localization, placement_type, group, image_id))
+            changes.placed.append(place_image(client, localization, placement_type, group, image_id))
+            changes.own.append(changes.placed[-1])
         except Unanswered:
-            changes.unanswered = image_id
-            raise
+            # It may be there all the same. If the group shows the image now, that is what this run wants, whoever placed it; but nothing
+            # tells who did, so it does not count as this run's own.
+            found = [placement_id for placement_id, shown in group_placements(client, localization, placement_type, group)
+                     if shown == image_id and placement_id not in known and placement_id not in changes.placed]
+            if not found:
+                raise
+            changes.placed.append(found[0])
         count += 1
 
 
@@ -618,41 +640,47 @@ def replace_placements(client: Client, label: str, localization: dict, placement
         return []
     before, obsolete, changes = group_placements(client, localization, placement_type, group), list(removed), Changes()
     try:
-        add_placements(client, localization, placement_type, group, limit, len(before), image_ids, obsolete, changes)
+        add_placements(client, localization, placement_type, group, limit, [placement_id for placement_id, _ in before], image_ids, obsolete, changes)
     except Failure as failure:
         try:
             others = undo_changes(client, localization, placement_type, group, limit, before, changes)
         except Failure as second:
             raise Failure(f"{label}: {failure}; putting the earlier images back failed too ({second}), so some may be missing: "
                           "check App Store Connect and run the command again") from None
-        advice = (f"somebody else added {others} meanwhile, and the next run removes what has no local file, so check App Store Connect first"
-                  if others else "run the command again")
-        raise Failure(f"{label}: {failure}; its earlier images are back in place, {advice}") from None
+        advice = (f"new images that may be somebody else's were left there: {others}. The next run removes what has no local file, "
+                  "so check App Store Connect first" if others else "run the command again")
+        raise Failure(f"{label}: {failure}; its earlier images are back in place; {advice}") from None
     for placement_id in obsolete:  # if this fails, the next run removes the rest
         remove_placement(client, placement_id)
-    return changes.added
+    return changes.placed
 
 
 def undo_changes(client: Client, localization: dict, placement_type: str, group: str, limit: int, before: list[tuple[str, str | None]],
                  changes: Changes) -> int:
-    """Returns how many placements somebody else added since `before`; those stay."""
-    now = group_placements(client, localization, placement_type, group)
-    present = [placement_id for placement_id, _ in now]
-    new = [(placement_id, image_id) for placement_id, image_id in now if placement_id not in dict(before)]
-    own = [placement_id for placement_id, _ in new if placement_id in changes.added]
-    # a placement whose answer was lost has no known id, but it shows the image that was being placed
-    own += [placement_id for placement_id, image_id in new if image_id == changes.unanswered and placement_id not in own][:1]
-    others = [placement_id for placement_id, _ in new if placement_id not in own]
-    lost = [(placement_id, image_id) for placement_id, image_id in before if placement_id in changes.removed and placement_id not in present]
+    """Removes what this run certainly placed and places again what it removed. Returns how many other new placements there are."""
+    now = [placement_id for placement_id, _ in group_placements(client, localization, placement_type, group)]
+    own = [placement_id for placement_id in now if placement_id in changes.own]
+    others = [placement_id for placement_id in now if placement_id not in dict(before) and placement_id not in own]
+    lost = [(placement_id, image_id) for placement_id, image_id in before if placement_id in changes.removed and placement_id not in now]
     if any(image_id is None for _, image_id in lost):
         raise Failure("App Store Connect did not say which image a removed placement had")
     again = Changes()
-    add_placements(client, localization, placement_type, group, limit, len(now), [image_id for _, image_id in lost if image_id], own, again)
+    add_placements(client, localization, placement_type, group, limit, now, [image_id for _, image_id in lost if image_id], own, again)
     for placement_id in own:
         remove_placement(client, placement_id)
     if lost:
-        replaced = dict(zip([placement_id for placement_id, _ in lost], again.added))
-        order = [replaced.get(placement_id, placement_id) for placement_id, _ in before if placement_id in present or placement_id in replaced] + others
+        # Only the images that came back need a place: after the one they followed before. The rest keeps the order it has now, which
+        # somebody else may have changed.
+        replaced = dict(zip([placement_id for placement_id, _ in lost], again.placed))
+        gone = {*changes.own, *changes.removed, *again.placed}
+        order = [placement_id for placement_id, _ in group_placements(client, localization, placement_type, group) if placement_id not in gone]
+        previous = None
+        for old_id, _ in before:
+            placement_id = replaced.get(old_id, old_id)
+            if old_id in replaced:
+                order.insert(order.index(previous) + 1 if previous else 0, placement_id)
+            if placement_id in order:
+                previous = placement_id
         if len(order) > 1:
             order_placements(client, localization, group, order)
     return len(others)
@@ -758,8 +786,10 @@ def screenshots(client: Client, root: Path, previews: Path, version_string: str,
         added = iter(replace_placements(client, label, localization, "APP_SCREENSHOT", group, specs[group][1],
                                         [images[checksum] for (_, _, checksum), placement in zip(files, kept) if placement is None], removed))
         order = [placement or next(added) for placement in kept]
-        order_placements(client, localization, group, order)
-        print(f"  {label}: placed {kept.count(None)}, removed {len(removed)}, {len(order)} in order")
+        others = [placement_id for placement_id, _ in group_placements(client, localization, "APP_SCREENSHOT", group) if placement_id not in {*order, *removed}]
+        order_placements(client, localization, group, order + others)
+        print(f"  {label}: placed {kept.count(None)}, removed {len(removed)}, {len(order)} in order"
+              + (f"; left {len(others)} that somebody else added meanwhile, which the next run removes" if others else ""))
 
 
 # Header and search results art: one image per placement per localization, kept in the app's Asset Library

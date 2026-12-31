@@ -253,6 +253,8 @@ class FakeStore(listing.Client):
             image = self.placements[parts[1]]["image"]
             return {"data": {"id": parts[1]}, "included": [{"id": image, "attributes": self.images[image]}]}
         if method == "DELETE" and parts[0] == "appAssetLibraryPlacements":
+            if parts[1] not in self.placements:
+                raise listing.NotFound(f"DELETE {path}: HTTP 404")
             gone = self.placements.pop(parts[1])
             key = gone["locale"], gone["group"]
             self.fewest[key] = min(self.fewest.get(key, 99), len(self.shown(*key, gone["type"])))
@@ -404,47 +406,119 @@ class ScreenshotSyncTests(unittest.TestCase):
                 self.sync(store)
                 self.assertEqual(store.shown("en-US", self.PHONE), names)
 
-    def test_restores_when_only_the_answer_to_a_placement_was_lost(self):
+    def test_goes_on_when_only_the_answer_to_a_placement_was_lost(self):
         store = FakeStore()
         self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
         self.sync(store)
-        old = store.shown("en-US", self.PHONE)
-        self.render("en-US", "iphone-6.9-lg", *"abcdefghXY")
+        names = self.render("en-US", "iphone-6.9-lg", *"abcdefghXY")
         store.lost_answers = 1
-        with self.assertRaisesRegex(listing.Failure, "back in place"):
-            self.sync(store)
-        self.assertEqual(store.shown("en-US", self.PHONE), old)
+        self.sync(store)
+        self.assertEqual(store.shown("en-US", self.PHONE), names)
+
+    def edit_before_placement(self, store, number, edit, fail=True):
+        """Somebody else changes the group just before this run's placement `number`, which then fails."""
+        seen = []
+
+        def before(method, path):
+            if (method, path) == ("POST", "/appAssetLibraryPlacements"):
+                seen.append(path)
+                if len(seen) == number:
+                    edit()
+                    if fail:
+                        raise (fail if isinstance(fail, Exception) else listing.Failure("POST /appAssetLibraryPlacements: HTTP 409"))
+        store.before = before
 
     def test_rollback_leaves_other_peoples_changes_alone(self):
         for count, theirs in ((3, "theirs.png"), (9, "theirs.png"), (3, None)):
-            for lost_answer in (False, True):
-                with self.subTest(count=count, theirs=theirs, lost_answer=lost_answer):
-                    store = FakeStore()
-                    self.render("en-US", "iphone-6.9-lg", *"abcdefghi"[:count])
+            with self.subTest(count=count, theirs=theirs):
+                store = FakeStore()
+                self.render("en-US", "iphone-6.9-lg", *"abcdefghi"[:count])
+                self.sync(store)
+                old = store.shown("en-US", self.PHONE)
+                self.render("en-US", "iphone-6.9-lg", *"klmnopqrs"[:count])
+                self.edit_before_placement(store, 2, lambda: store.add("en-US", self.PHONE, theirs) if theirs
+                                           else store.placements.pop(next(iter(store.placements))))
+                with self.assertRaisesRegex(listing.Failure, "back in place; " + ("new images that may be somebody else's were left there: 1" if theirs else "run the command again")):
                     self.sync(store)
-                    old = store.shown("en-US", self.PHONE)
-                    self.render("en-US", "iphone-6.9-lg", *"klmnopqrs"[:count])
-                    self.refuse_placements(store, after=1)
-                    refuse, edited = store.before, []
+                self.assertEqual(store.shown("en-US", self.PHONE), old + [theirs] if theirs else old[1:])
+
+    def test_success_leaves_what_somebody_else_added_until_the_next_run(self):
+        store = FakeStore()
+        names = self.render("en-US", "iphone-6.9-lg", "a", "b")
+        self.edit_before_placement(store, 2, lambda: store.add("en-US", self.PHONE, "theirs.png"), fail=False)
+        self.assertIn("left 1 that somebody else added meanwhile", self.sync(store))
+        self.assertEqual(store.shown("en-US", self.PHONE), names + ["theirs.png"])
+
+    def test_rollback_does_not_bring_back_what_somebody_else_removed_first(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
+        self.sync(store)
+        old, first = store.shown("en-US", self.PHONE), next(iter(store.placements))
+        self.render("en-US", "iphone-6.9-lg", *"klmnopqrst")
+        self.refuse_placements(store, times=1)
+        refuse = store.before
+
+        def before(method, path):
+            if method == "DELETE" and path.endswith(f"/{first}"):
+                store.placements.pop(first, None)
+            refuse(method, path)
+        store.before = before
+        with self.assertRaisesRegex(listing.Failure, "back in place"):
+            self.sync(store)
+        self.assertEqual(store.shown("en-US", self.PHONE), old[1:])
+
+    def test_same_image_from_somebody_else_is_used_and_never_removed(self):
+        for later_failure in (False, True):
+            with self.subTest(later_failure=later_failure):
+                store = FakeStore()
+                self.render("en-US", "iphone-6.9-lg", "a", "b")
+                self.sync(store)
+                old = store.shown("en-US", self.PHONE)
+                names = self.render("en-US", "iphone-6.9-lg", "c", "d")
+
+                def same_image():
+                    image = next(i for i, a in store.images.items() if a["fileName"] == names[0])
+                    store.placements["theirs"] = {"locale": "en-US", "group": self.PHONE, "type": "APP_SCREENSHOT", "image": image}
+                self.edit_before_placement(store, 1, same_image, fail=listing.Unanswered("POST /appAssetLibraryPlacements: timed out"))
+                if later_failure:
+                    first, calls = store.before, []
 
                     def before(method, path):
+                        first(method, path)
                         if (method, path) == ("POST", "/appAssetLibraryPlacements"):
-                            edited.append(path)
-                            if len(edited) == 2:  # somebody else edits the group just before the second placement fails
-                                if theirs:
-                                    store.add("en-US", self.PHONE, theirs)
-                                else:
-                                    del store.placements[next(iter(store.placements))]
-                                if lost_answer and count < 9:
-                                    store.lost_answers = 1
-                                    return
-                            if len(edited) > 2:
-                                return
-                        refuse(method, path)
+                            calls.append(path)
+                            if len(calls) == 1:  # the first one never gets here
+                                raise listing.Failure("POST /appAssetLibraryPlacements: HTTP 409")
                     store.before = before
-                    with self.assertRaisesRegex(listing.Failure, "back in place, " + ("somebody else added 1" if theirs else "run the command again")):
+                    with self.assertRaisesRegex(listing.Failure, "back in place; new images that may be somebody else's were left there: 1"):
                         self.sync(store)
-                    self.assertEqual(store.shown("en-US", self.PHONE), old + [theirs] if theirs else old[1:])
+                    self.assertEqual(store.shown("en-US", self.PHONE), [*old, names[0]])
+                else:
+                    self.sync(store)
+                    self.assertEqual(store.shown("en-US", self.PHONE), names)
+                self.assertIn("theirs", store.placements)
+
+    def test_rollback_keeps_an_order_somebody_else_made(self):
+        for removed_index in (0, 4, 9):
+            with self.subTest(removed_index=removed_index):
+                store = FakeStore()
+                images = list("abcdefghij")
+                self.render("en-US", "iphone-6.9-lg", *images)
+                self.sync(store)
+                old = store.shown("en-US", self.PHONE)
+                images[removed_index] = "X"
+                self.render("en-US", "iphone-6.9-lg", *images)
+
+                def swap():  # the second and third change places
+                    ids = list(store.placements)
+                    second = next(i for i in ids if store.images[store.placements[i]["image"]]["fileName"] == old[1])
+                    order = [i for i in ids if i != second]
+                    order.insert(order.index(next(i for i in ids if store.images[store.placements[i]["image"]]["fileName"] == old[2])) + 1, second)
+                    store.placements = {i: store.placements[i] for i in order}
+                self.edit_before_placement(store, 1, swap)
+                with self.assertRaisesRegex(listing.Failure, "back in place"):
+                    self.sync(store)
+                self.assertEqual(store.shown("en-US", self.PHONE), [old[0], old[2], old[1], *old[3:]])
 
     def test_rollback_never_makes_room_by_removing_somebody_elses_image(self):
         store = FakeStore()
