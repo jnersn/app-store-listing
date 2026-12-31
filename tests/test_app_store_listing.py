@@ -247,7 +247,7 @@ class FakeStore(listing.Client):
             self.placements[placement] = {"locale": locale, "group": attributes["placementGroup"], "type": attributes["placementType"], "image": image}
             if self.lost_answers:
                 self.lost_answers -= 1
-                raise listing.Failure("POST /appAssetLibraryPlacements: timed out")
+                raise listing.Unanswered("POST /appAssetLibraryPlacements: timed out")
             return {"data": {"id": placement}}
         if method == "GET" and parts[0] == "appAssetLibraryPlacements":
             image = self.placements[parts[1]]["image"]
@@ -414,6 +414,55 @@ class ScreenshotSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(listing.Failure, "back in place"):
             self.sync(store)
         self.assertEqual(store.shown("en-US", self.PHONE), old)
+
+    def test_rollback_leaves_other_peoples_changes_alone(self):
+        for count, theirs in ((3, "theirs.png"), (9, "theirs.png"), (3, None)):
+            for lost_answer in (False, True):
+                with self.subTest(count=count, theirs=theirs, lost_answer=lost_answer):
+                    store = FakeStore()
+                    self.render("en-US", "iphone-6.9-lg", *"abcdefghi"[:count])
+                    self.sync(store)
+                    old = store.shown("en-US", self.PHONE)
+                    self.render("en-US", "iphone-6.9-lg", *"klmnopqrs"[:count])
+                    self.refuse_placements(store, after=1)
+                    refuse, edited = store.before, []
+
+                    def before(method, path):
+                        if (method, path) == ("POST", "/appAssetLibraryPlacements"):
+                            edited.append(path)
+                            if len(edited) == 2:  # somebody else edits the group just before the second placement fails
+                                if theirs:
+                                    store.add("en-US", self.PHONE, theirs)
+                                else:
+                                    del store.placements[next(iter(store.placements))]
+                                if lost_answer and count < 9:
+                                    store.lost_answers = 1
+                                    return
+                            if len(edited) > 2:
+                                return
+                        refuse(method, path)
+                    store.before = before
+                    with self.assertRaisesRegex(listing.Failure, "back in place, " + ("somebody else added 1" if theirs else "run the command again")):
+                        self.sync(store)
+                    self.assertEqual(store.shown("en-US", self.PHONE), old + [theirs] if theirs else old[1:])
+
+    def test_rollback_never_makes_room_by_removing_somebody_elses_image(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
+        self.sync(store)
+        old = store.shown("en-US", self.PHONE)
+        self.render("en-US", "iphone-6.9-lg", *"Xbcdefghij")
+
+        def before(method, path):
+            if (method, path) == ("POST", "/appAssetLibraryPlacements") and "theirs.png" not in store.shown("en-US", self.PHONE):
+                store.add("en-US", self.PHONE, "theirs.png")  # takes the place that was just freed
+                raise listing.Failure("POST /appAssetLibraryPlacements: HTTP 409")
+            if (method, path) == ("POST", "/appAssetLibraryPlacements"):
+                raise listing.Failure("POST /appAssetLibraryPlacements: HTTP 409 the group is full")
+        store.before = before
+        with self.assertRaisesRegex(listing.Failure, "putting the earlier images back failed too .*the group is full"):
+            self.sync(store)
+        self.assertEqual(store.shown("en-US", self.PHONE), old[1:] + ["theirs.png"])
 
     def test_says_so_when_the_earlier_images_cannot_be_put_back(self):
         store = FakeStore()
