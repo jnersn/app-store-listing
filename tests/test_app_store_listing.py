@@ -125,8 +125,8 @@ class ScreenshotTests(unittest.TestCase):
             self.assertEqual([path.name for _, path, _ in files], ["01_1.png", "02_4.png"])
             name, path, checksum = files[0]
             self.assertEqual((name, checksum), (f"iphone-6.9-lg-01_1-{checksum}.png", listing.digest(path)))
-            self.assertEqual(listing.name_checksum({"attributes": {"fileName": name}}), checksum)
-            self.assertIsNone(listing.name_checksum({"attributes": {"fileName": "01_1.png"}}))
+            self.assertEqual(listing.name_checksum(name), checksum)
+            self.assertIsNone(listing.name_checksum("01_1.png"))
             self.assertEqual(listing.check_screenshots("de-DE/iphone-6.9-lg", files, sizes, 2), [])
             self.assertEqual(listing.check_screenshots("de-DE/iphone-6.9-lg", files, sizes, 1), ["de-DE/iphone-6.9-lg: 2 screenshots, limit 1"])
             self.assertEqual(listing.local_screenshots(Path(tmp), "fi", "iphone-6.9-lg"), [])
@@ -137,11 +137,11 @@ class ScreenshotTests(unittest.TestCase):
 
     def test_match_keeps_placed_images(self):
         files = [("a", Path("a"), "c1"), ("b", Path("b"), "c2")]
-        self.assertEqual(listing.match_screenshots([("p1", "c1", False), ("p2", "c2", False)], files), (["p1", "p2"], []))
-        self.assertEqual(listing.match_screenshots([("p2", "c2", False), ("p1", "c1", False)], files), (["p1", "p2"], []))
-        self.assertEqual(listing.match_screenshots([("p1", "c1", False), ("p3", None, False)], files), (["p1", None], ["p3"]))
+        self.assertEqual(listing.match_screenshots([("p1", "c1", "APPROVED"), ("p2", "c2", "APPROVED")], files), (["p1", "p2"], []))
+        self.assertEqual(listing.match_screenshots([("p2", "c2", "APPROVED"), ("p1", "c1", "APPROVED")], files), (["p1", "p2"], []))
+        self.assertEqual(listing.match_screenshots([("p1", "c1", "APPROVED"), ("p3", None, "APPROVED")], files), (["p1", None], ["p3"]))
         # the same image twice needs two placements
-        self.assertEqual(listing.match_screenshots([("p1", "c1", False)], [files[0], files[0]]), (["p1", None], []))
+        self.assertEqual(listing.match_screenshots([("p1", "c1", "APPROVED")], [files[0], files[0]]), (["p1", None], []))
 
     def test_mac_target_override(self):
         self.assertEqual(listing.screenshot_targets_for("MAC_OS", {"SCREENSHOT_TARGET": "mac-14"}), {"mac-14": "MAC_PROFILE"})
@@ -170,20 +170,23 @@ class FakeStore(listing.Client):
         self.processed_state = "PREPARE_FOR_SUBMISSION"
         self.writes: list[str] = []
         self.count = 0
+        self.before = lambda method, path: None  # called before each request; raise a Failure here to refuse it
+        self.lost_answers = 0  # so many placements are made, but the answer never arrives
+        self.fewest: dict[tuple[str, str], int] = {}  # (locale, group) -> the fewest placements it had after a removal
 
     def new_id(self, kind):
         self.count += 1
         return f"{kind}{self.count}"
 
-    def add(self, locale, group, name, size=1, state="APPROVED"):
+    def add(self, locale, group, name, size=1, state="APPROVED", kind="APP_SCREENSHOT"):
         image = self.new_id("image")
         self.images[image] = {"fileName": name, "fileSize": size, "state": state}
         placement = self.new_id("placement")
-        self.placements[placement] = {"locale": locale, "group": group, "type": "APP_SCREENSHOT", "image": image}
+        self.placements[placement] = {"locale": locale, "group": group, "type": kind, "image": image}
         return placement
 
-    def shown(self, locale, group):
-        return [self.images[p["image"]]["fileName"] for p in self.placements.values() if (p["locale"], p["group"]) == (locale, group)]
+    def shown(self, locale, group, kind="APP_SCREENSHOT"):
+        return [self.images[p["image"]]["fileName"] for p in self.placements.values() if (p["locale"], p["group"], p["type"]) == (locale, group, kind)]
 
     def paged(self, path, resources, query, included=()):
         start = int(query.get("cursor", 0))
@@ -194,6 +197,7 @@ class FakeStore(listing.Client):
         path, _, cursor = path.partition("?cursor=")
         if cursor:
             query["cursor"] = cursor
+        self.before(method, path)
         if method != "GET":
             self.writes.append(f"{method} {path.split('/')[1]}")
         parts = path.strip("/").split("/")
@@ -219,7 +223,8 @@ class FakeStore(listing.Client):
             return {"data": [{"attributes": attributes} for attributes in self.old_sets[parts[1]]]}
         if parts[0] == "appStoreVersionLocalizations" and parts[-1] == "placements":
             found = [{"id": i, "attributes": {"placementGroup": p["group"], "placementType": p["type"]},
-                      "relationships": {"image": {"data": {"id": p["image"]}}}} for i, p in self.placements.items() if p["locale"] == parts[1]]
+                      "relationships": {"image": {"data": {"id": p["image"]}}}} for i, p in self.placements.items()
+                     if p["locale"] == parts[1] and p["type"] == query.get("filter[placementType]", p["type"])]
             return self.paged(path, found, query, [{"id": i, "attributes": a} for i, a in self.images.items()])
         if path == "/appAssetLibraries/library/images":
             return self.paged(path, [{"id": i, "attributes": a} for i, a in self.images.items()], query)
@@ -236,13 +241,21 @@ class FakeStore(listing.Client):
             locale, image = relationships["appStoreVersionLocalization"]["data"]["id"], relationships["image"]["data"]["id"]
             if self.images[image]["state"] not in listing.USABLE_IMAGES - {"UPLOAD_COMPLETE"}:
                 raise AssertionError("placed an image that is not processed")
-            if len(self.shown(locale, attributes["placementGroup"])) >= 10:
+            if len(self.shown(locale, attributes["placementGroup"], attributes["placementType"])) >= (10 if attributes["placementType"] == "APP_SCREENSHOT" else 1):
                 raise AssertionError("placed more than the group takes")
             placement = self.new_id("placement")
             self.placements[placement] = {"locale": locale, "group": attributes["placementGroup"], "type": attributes["placementType"], "image": image}
+            if self.lost_answers:
+                self.lost_answers -= 1
+                raise listing.Failure("POST /appAssetLibraryPlacements: timed out")
             return {"data": {"id": placement}}
+        if method == "GET" and parts[0] == "appAssetLibraryPlacements":
+            image = self.placements[parts[1]]["image"]
+            return {"data": {"id": parts[1]}, "included": [{"id": image, "attributes": self.images[image]}]}
         if method == "DELETE" and parts[0] == "appAssetLibraryPlacements":
-            del self.placements[parts[1]]
+            gone = self.placements.pop(parts[1])
+            key = gone["locale"], gone["group"]
+            self.fewest[key] = min(self.fewest.get(key, 99), len(self.shown(*key, gone["type"])))
             return {}
         if (method, path) == ("POST", "/appAssetLibraryPlacementOrderingRequests"):
             order = [p["id"] for p in data["relationships"]["orderedPlacements"]["data"]]
@@ -349,6 +362,98 @@ class ScreenshotSyncTests(unittest.TestCase):
         self.sync(store)
         self.assertEqual(store.shown("en-US", self.PHONE), names)
 
+    @staticmethod
+    def refuse_placements(store, after=0, times=99):
+        """Refuses `times` placements once `after` were made."""
+        seen = []
+
+        def before(method, path):
+            if (method, path) == ("POST", "/appAssetLibraryPlacements"):
+                seen.append(path)
+                if after < len(seen) <= after + times:
+                    raise listing.Failure("POST /appAssetLibraryPlacements: HTTP 500")
+        store.before = before
+
+    def test_places_new_images_before_it_removes_old_ones(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", "a", "b", "c")
+        self.sync(store)
+        names = self.render("en-US", "iphone-6.9-lg", "d", "e", "f")
+        self.sync(store)
+        self.assertEqual((store.shown("en-US", self.PHONE), store.fewest["en-US", self.PHONE]), (names, 3))
+        # in a full group there is never more than one missing
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
+        self.sync(store)
+        store.fewest.clear()
+        names = self.render("en-US", "iphone-6.9-lg", *"klmnopqrst")
+        self.sync(store)
+        self.assertEqual((store.shown("en-US", self.PHONE), store.fewest["en-US", self.PHONE]), (names, 9))
+
+    def test_failed_placement_puts_the_earlier_images_back(self):
+        for count, after in ((3, 0), (3, 1), (10, 0), (10, 1), (10, 9)):
+            with self.subTest(count=count, after=after):
+                store = FakeStore()
+                self.render("en-US", "iphone-6.9-lg", *"abcdefghij"[:count])
+                self.sync(store)
+                old = store.shown("en-US", self.PHONE)
+                names = self.render("en-US", "iphone-6.9-lg", *"klmnopqrst"[:count])
+                self.refuse_placements(store, after, times=1)
+                with self.assertRaisesRegex(listing.Failure, "en-US iphone-6.9-lg: .*HTTP 500; its earlier images are back in place"):
+                    self.sync(store)
+                self.assertEqual(store.shown("en-US", self.PHONE), old)
+                self.sync(store)
+                self.assertEqual(store.shown("en-US", self.PHONE), names)
+
+    def test_restores_when_only_the_answer_to_a_placement_was_lost(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
+        self.sync(store)
+        old = store.shown("en-US", self.PHONE)
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghXY")
+        store.lost_answers = 1
+        with self.assertRaisesRegex(listing.Failure, "back in place"):
+            self.sync(store)
+        self.assertEqual(store.shown("en-US", self.PHONE), old)
+
+    def test_says_so_when_the_earlier_images_cannot_be_put_back(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", *"abcdefghij")
+        self.sync(store)
+        self.render("en-US", "iphone-6.9-lg", *"klmnopqrst")
+        self.refuse_placements(store)
+        with self.assertRaisesRegex(listing.Failure, "putting the earlier images back failed too"):
+            self.sync(store)
+        self.assertEqual(len(store.shown("en-US", self.PHONE)), 9)
+
+    def test_render_that_changes_during_the_sync_is_not_uploaded(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", "a")
+
+        def before(method, path):
+            if path == "/apps/app/assetLibrary":
+                self.render("en-US", "iphone-6.9-lg", "b")
+        store.before = before
+        with self.assertRaisesRegex(listing.Failure, "01_x.png changed while the command was running"):
+            self.sync(store)
+        self.assertEqual((store.writes, store.images), ([], {}))
+        store.before = lambda method, path: None
+        self.sync(store)
+        self.assertEqual(store.shown("en-US", self.PHONE), [name for name, _, _ in listing.local_screenshots(self.previews, "en-US", "iphone-6.9-lg")])
+
+    def test_reports_rejected_screenshots(self):
+        store = FakeStore()
+        self.render("en-US", "iphone-6.9-lg", "a", "b")
+        self.sync(store)
+        store.images[list(store.images)[1]]["state"] = "REJECTED"
+        output = self.sync(store)
+        self.assertIn("en-US iphone-6.9-lg: App Review rejected 02_x.png; change the image", output)
+        self.assertNotIn("up to date", output)
+        self.assertEqual(store.writes, [])
+        self.render("en-US", "iphone-6.9-lg", "a", "b", "c")  # also when something else changes
+        self.assertIn("App Review rejected 02_x.png", self.sync(store))
+        self.render("en-US", "iphone-6.9-lg", "a", "d", "c")
+        self.assertNotIn("rejected", self.sync(store))
+
     def test_recognises_uploads_from_before_names_had_checksums(self):
         store = FakeStore()
         self.render("en-US", "iphone-6.9-lg", "a", "b")
@@ -427,6 +532,30 @@ class BannerValidationTests(unittest.TestCase):
             ios_client = listing.Client(lambda: "tok", "com.example.ios", platform="IOS")
             with self.assertRaisesRegex(listing.Failure, "no folder for xx-XX"):
                 listing.banners(ios_client, root, root, "1.0", ["xx-XX"], True)
+
+    def test_replaces_one_banner_and_keeps_it_when_that_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, art = Path(tmp) / "listing", Path(tmp) / "art"
+            (root / "en-US").mkdir(parents=True)
+            ScreenshotTests.png(art / "en-US" / "header.png", 3840, 1646)
+            store, shown = FakeStore(), ("en-US", "DEFAULT_PROFILE", "PRODUCT_PAGE_HEADER_ASSET")
+            store.add(shown[0], shown[1], "old.png", kind=shown[2])
+
+            def sync():
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    listing.banners(store, root, art, "2.0", [], False)
+                return output.getvalue()
+
+            ScreenshotSyncTests.refuse_placements(store, times=1)
+            with self.assertRaisesRegex(listing.Failure, "en-US header: .*back in place"):
+                sync()
+            self.assertEqual(store.shown(*shown), ["old.png"])
+            sync()
+            self.assertEqual(store.shown(*shown), [listing.banner_name("header", art / "en-US" / "header.png")])
+            self.assertIn("up to date", sync())
+            list(store.images.values())[-1]["state"] = "REJECTED"
+            self.assertIn("App Review rejected it", sync())
 
 
 if __name__ == "__main__":

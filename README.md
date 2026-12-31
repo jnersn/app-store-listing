@@ -73,6 +73,8 @@ Screenshots go through App Store Connect's [App Asset Library](https://developer
 - `--target` (repeatable) syncs only the group that folder belongs to. For iPhone Duo that is always both displays.
 - Only what differs is touched: unchanged screenshots stay in place, a new order needs no upload, and an image that several languages share is uploaded once.
 - Every image is uploaded and processed before the first screenshot is replaced, so a failed upload leaves the listing as it was. Run the command again to continue: images that already arrived are used.
+- New screenshots are placed before old ones are removed. In a full group they are swapped one at a time. If App Store Connect refuses one, the group is put back as it was.
+- Screenshots that App Review rejected are listed by name on every run, also when nothing else differs.
 - The library reports no checksum, so uploads are named `<target>-<file>-<checksum>.png`. For screenshots uploaded by 0.1.0 the checksum still comes from the deprecated screenshot sets; once Apple removes those, such screenshots are uploaded once more.
 - Replaced images stay in the library, where earlier versions may still show them.
 
